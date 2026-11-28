@@ -218,6 +218,35 @@ function buildSchedule(T, R) {
   }
   return rounds;
 }
+// 予選の組み合わせ（同じチームの2人は別々の卓。2026-11-28 ボス決定）
+// 各回、どの卓にも4チームから1人ずつ入るように分ける。何度も同じ相手と当たらないよう、候補をたくさん作って一番ばらけるものを選ぶ
+const canSplitTables = teams => !!teams && teams.length >= 4 && teams.length % 2 === 0 && teams.every(tm => tm.length === 2);
+function buildSplitSchedule(teams, R) {
+  const T = teams.length, met = {};
+  const key = (a, b) => (a < b ? `${a}-${b}` : `${b}-${a}`);
+  const rounds = [];
+  for (let r = 0; r < R; r++) {
+    let best = null, bestScore = Infinity;
+    for (let tries = 0; tries < 3000; tries++) {
+      const P1 = shuffle(Array.from({ length: T }, (_, i) => i)), P2 = shuffle(P1);
+      const flip = teams.map(() => Math.random() < 0.5);
+      const tables = [];
+      let ok = true;
+      for (let k = 0; k < T / 2 && ok; k++) {
+        const ts = [P1[2 * k], P1[2 * k + 1], P2[2 * k], P2[2 * k + 1]];
+        if (new Set(ts).size !== 4) { ok = false; break; }
+        tables.push(ts.map((ti, j) => ({ ti, id: teams[ti][(j < 2) !== flip[ti] ? 0 : 1] })));
+      }
+      if (!ok) continue;
+      let score = 0;
+      tables.forEach(tb => tb.forEach((a, i) => tb.slice(i + 1).forEach(b => { score += (met[key(a.id, b.id)] || 0) ** 2; })));
+      if (score < bestScore) { best = tables; bestScore = score; if (score === 0) break; }
+    }
+    best.forEach(tb => tb.forEach((a, i) => tb.slice(i + 1).forEach(b => { met[key(a.id, b.id)] = (met[key(a.id, b.id)] || 0) + 1; })));
+    rounds.push(best.map(tb => shuffle(tb)));
+  }
+  return rounds;
+}
 // 自動の席順：タッグの2人は対面（東と西、南と北）
 function autoSeats(teamX, teamY) {
   const [X, Y] = shuffle([shuffle(teamX), shuffle(teamY)]);
@@ -1089,7 +1118,9 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
   const baseRound = partial ? lastDoneRound : lastDoneRound - 1; // 比べる相手：直前に全卓が終わった回戦
   const prevRank = {};
   if (teams && baseRound >= 1) teamStandings(teams, prelimGames.filter(g => g.round <= baseRound)).forEach((r, i) => { prevRank[r.idx] = i; });
-  const remainOf = ti => prelimGames.filter(g => g.status !== "done" && g.team_idx.includes(ti)).length;
+  const remainOf = ti => new Set(prelimGames.filter(g => g.status !== "done" && g.team_idx.includes(ti)).map(g => g.round)).size; // 1回戦で2卓に分かれても1戦と数える
+  // 席（東南西北）が決まっているか。当日くじのときは、点数を入れるまで卓のメンバーだけ決まっていて席は未定
+  const seatFixed = g => !!g.seats && (s.seatMode === "auto" || g.status === "done" || !canSplitTables(teams));
   const fin = Number(s.finalists || 2);
   const myNext = teams ? prelimGames.find(g => g.status !== "done" && gameMembers(g, teams).includes(selfId)) : null;
   const canInput = g => isAdmin || (!!teams && gameMembers(g, teams).includes(selfId)); // その卓の4人と運営は、入力済みでも修正できる
@@ -1207,10 +1238,14 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
     if (!teams) return;
     const R = Math.max(1, Number(s.prelimGames) || 3);
     if (!skipConfirm && !window.confirm(`予選${R}回分の組み合わせ${s.seatMode === "auto" ? "と席順" : ""}を作ります。よろしいですか？`)) return;
-    const rows = buildSchedule(teams.length, R).flatMap((round, ri) => round.pairs.map((pr, ti) => ({
-      tournament_id: cur.id, stage: "prelim", round: ri + 1, table_no: ti + 1, team_idx: pr,
-      seats: s.seatMode === "auto" ? autoSeats(teams[pr[0]], teams[pr[1]]) : null,
-    })));
+    const rows = canSplitTables(teams)
+      ? buildSplitSchedule(teams, R).flatMap((tables, ri) => tables.map((tb, ti) => ({
+          tournament_id: cur.id, stage: "prelim", round: ri + 1, table_no: ti + 1, team_idx: tb.map(x => x.ti), seats: tb.map(x => x.id),
+        })))
+      : buildSchedule(teams.length, R).flatMap((round, ri) => round.pairs.map((pr, ti) => ({
+          tournament_id: cur.id, stage: "prelim", round: ri + 1, table_no: ti + 1, team_idx: pr,
+          seats: s.seatMode === "auto" ? autoSeats(teams[pr[0]], teams[pr[1]]) : null,
+        })));
     const { error } = await supabase.from("tournament_games").insert(rows);
     if (error) { console.error("schedule error:", error); showToast("error", "⚠️ 組み合わせの保存失敗: " + error.message); return; }
     await supabase.from("tournaments").update({ status: "prelim", updated_at: new Date().toISOString() }).eq("id", cur.id);
@@ -1496,8 +1531,8 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
                             const m = members.find(x => x.id === id);
                             return (
                               <div key={id} className="tk-row" style={{ fontSize: 12, padding: "2px 0" }}>
-                                <span className="tk-muted" style={{ width: 18 }}>{g.seats ? SEAT_NAMES[k] : ""}</span>
-                                <span style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{m?.name}{(g.yakuman || []).includes(id) ? " ★役満" : ""}</span>
+                                <span className="tk-muted" style={{ width: 18 }}>{seatFixed(g) ? SEAT_NAMES[k] : ""}</span>
+                                <span style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{m?.name}{g.team_idx.length > 2 ? <span className="tk-muted">（チーム{TEAM_NAMES[teams.findIndex(tm => tm.includes(id))]}）</span> : null}{(g.yakuman || []).includes(id) ? " ★役満" : ""}</span>
                                 {done && <>
                                   <span style={{ width: 60, textAlign: "right" }}>{Number(g.raw?.[id]).toLocaleString()}</span>
                                   <span style={{ width: 50, textAlign: "right", fontWeight: 700, color: Number(g.points?.[id]) >= 0 ? "#f7cd79" : "#7fb9e0" }}>{fmtPt(g.points?.[id] || 0)}</span>
@@ -1863,7 +1898,7 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
         return (
           <div className="tk-sheet-bg" onClick={() => setGameSheet(null)}>
             <div className="tk-sheet" onClick={e => e.stopPropagation()}>
-              <GameSheet game={g} teams={teams} members={members} Av={Av} rule={rule} showToast={showToast}
+              <GameSheet game={g} teams={teams} members={members} Av={Av} rule={rule} showToast={showToast} seatPick={!seatFixed(g)}
                 onDone={() => { setGameSheet(null); reload(); }} onClose={() => setGameSheet(null)} />
             </div>
           </div>
@@ -2193,7 +2228,7 @@ function GameRounds({ gs, teams, members, selfId, canInput, onOpen }) {
 }
 
 // ---- 対局の点数入力（素点・チップ・役満） ----
-function GameSheet({ game, teams, members, Av, rule, showToast, onDone, onClose }) {
+function GameSheet({ game, teams, members, Av, rule, showToast, seatPick, onDone, onClose }) {
   const initIds = gameMembers(game, teams);
   const openedAt = useRef(game.updated_at); // 開いた時点の更新時刻（他の人が先に保存したかの判定用）
   const [order, setOrder] = useState(initIds); // 席順（東南西北）。手動のときはここで選ぶ
@@ -2253,7 +2288,7 @@ function GameSheet({ game, teams, members, Av, rule, showToast, onDone, onClose 
       <div className="tk-muted" style={{ marginBottom: 10 }}>
         {game.team_idx.map(i => `チーム${TEAM_NAMES[i]}`).join(" vs ")}　素点を入れてください（3人入れると4人目は自動）。合計 {total.toLocaleString()}点
       </div>
-      {!game.seats && (
+      {(seatPick ?? !game.seats) && (
         <div style={{ marginBottom: 10 }}>
           <div className="tk-lbl" style={{ marginTop: 0 }}>席順（くじの結果）</div>
           {SEAT_NAMES.map((sn, k) => (
