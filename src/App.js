@@ -18,6 +18,11 @@ const SHOW_HILO_ICON = false;
 // 更新履歴 - 新しい機能は必ず今日の日付で追加してください
 // 今日: 2026-07-04
 const CHANGELOG = [
+  { date:"2026-11-30", features:[
+    "🏆 バグ修正：iPhoneで最高点の入力窓をタップすると、キーボードが出ずに窓が閉じてしまう不具合を修正（入力欄に自動でカーソルを置かない・数字キーボードの欄に変更。全角数字やカンマも読めます）",
+    "🏆 最高点の窓の「スキップ」は確認してから閉じるように。窓を出す前に半荘を先に保存するので、途中でアプリが閉じても点数は消えません",
+    "✏️ 精算済みの対局の「編集」で、トップが70以上の半荘に最高点（持ち点）をあとから入力・修正できるように",
+  ]},
   { date:"2026-11-28", features:[
     "🀄 大会モード：予選の組み合わせで、同じチームの2人は別々の卓に入るように（どの卓にも4チームから1人ずつ。同じ相手と何度も当たらないようにばらけさせる）。席順が当日くじのときは、点数を入れる画面で東南西北を選びます",
   ]},
@@ -2097,6 +2102,13 @@ function MvpAv({ m, sz, onClick }) {
   );
 }
 
+// 最高点の持ち点の入力を数字に直す（全角数字・カンマ・「点」などが混ざっても読む。数字がなければ null）
+function parseRawScore(s) {
+  const half = String(s ?? "").replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+  const digits = half.replace(/[^0-9]/g, "");
+  return digits ? parseInt(digits, 10) : null;
+}
+
 function Keypad({ value, onChange }) {
   function press(k) {
     if (k === "⌫") { onChange(value.length > 1 ? value.slice(0,-1) : ""); return; }
@@ -2901,6 +2913,8 @@ export default function App() {
     const sorted = playing.map(pid=>({pid, sc:N(scores[pid])})).sort((a,b)=>b.sc-a.sc);
     const topPlayer = sorted[0];
     if (topPlayer.sc >= 70) {
+      // 窓を出す前に半荘を先に保存する（窓の途中でアプリが閉じても点数が消えないように）
+      saveDraft(addDate, addRules, addSel, addStep, newRounds);
       setHighScoreModal({ roundIndex: newRounds.length-1, playerId: topPlayer.pid, score: topPlayer.sc });
       setHighScoreInput("");
       return; // 持ち点入力待ち
@@ -3325,14 +3339,15 @@ export default function App() {
                 {m?.name}さんが <span style={{color:"#ffd700",fontWeight:"bold",fontSize:15}}>{fw(highScoreModal.score)}</span> でトップ！
               </div>
               <div style={{fontSize:12,color:"#aaa",marginBottom:8}}>持ち点を入力してください（例: 85000）</div>
-              <input type="number" value={highScoreInput} onChange={e=>setHighScoreInput(e.target.value)}
+              {/* iPhone対策：自動でカーソルを置かない（画面がずれてタップが下のボタンに当たるため）。数字専用の欄でなく文字の欄＋数字キーボード */}
+              <input type="text" inputMode="numeric" value={highScoreInput} onChange={e=>setHighScoreInput(e.target.value)}
                 placeholder="持ち点を入力"
-                style={{...S.inp({width:"100%",fontSize:16,textAlign:"center",marginBottom:12})}}
-                autoFocus/>
+                style={{...S.inp({width:"100%",fontSize:16,textAlign:"center",marginBottom:12})}}/>
               <div style={{display:"flex",gap:8}}>
                 <button onClick={()=>{
-                  if(!highScoreInput||highScoreInput<25000){alert("正しい持ち点を入力してください");return;}
-                  const updated = addRounds.map((r,i)=>i===highScoreModal.roundIndex?{...r,highScore:{playerId:highScoreModal.playerId,rawScore:parseInt(highScoreInput)}}:r);
+                  const raw = parseRawScore(highScoreInput);
+                  if(raw==null||raw<25000){alert("正しい持ち点を入力してください（例: 85000）");return;}
+                  const updated = addRounds.map((r,i)=>i===highScoreModal.roundIndex?{...r,highScore:{playerId:highScoreModal.playerId,rawScore:raw}}:r);
                   setAddRounds(updated);
                   saveDraft(addDate,addRules,addSel,addStep,updated);
                   setHighScoreModal(null);
@@ -3348,6 +3363,7 @@ export default function App() {
                   setAddErr("");
                 }} style={{...S.br({flex:1,fontSize:13})}}>✅ 記録する</button>
                 <button onClick={()=>{
+                  if(!window.confirm("最高点を記録せずに進みますか？\n（あとから「✏️ 編集」で入力できます）")) return;
                   saveDraft(addDate,addRules,addSel,addStep,addRounds);
                   setHighScoreModal(null);
                   // フォームをリセット
@@ -3531,6 +3547,34 @@ export default function App() {
                       </div>
                     );
                   })}
+                  {/* 最高点（持ち点）：トップが70以上の半荘だけ。あとから入力・修正できる */}
+                  {(()=>{
+                    const topPid = sortedPl[0];
+                    if (topPid == null || N(r.scores[topPid]) < 70) return null;
+                    const tm = gm(topPid);
+                    const cur = r.highScore && r.highScore.rawScore != null ? String(r.highScore.rawScore) : "";
+                    const curNum = parseRawScore(cur);
+                    return (
+                      <div style={{marginTop:4,padding:"7px 8px",borderRadius:7,background:"rgba(255,215,0,0.08)",border:"1px solid rgba(255,215,0,0.35)"}}>
+                        <div style={{fontSize:11,color:"#ffd700",marginBottom:5}}>🏆 最高点（{tm?.name||"?"}さんの持ち点）</div>
+                        <input type="text" inputMode="numeric" placeholder="例: 85000（空欄＝記録なし）"
+                          value={cur}
+                          onChange={e=>{
+                            const raw = parseRawScore(e.target.value);
+                            setEditSession(prev=>({
+                              ...prev,
+                              rounds: prev.rounds.map((rr,i)=>{
+                                if (i!==ri) return rr;
+                                if (raw==null) { const rest = {...rr}; delete rest.highScore; return rest; }
+                                return {...rr, highScore:{playerId:topPid, rawScore:raw}};
+                              })
+                            }));
+                          }}
+                          style={{...S.inp({fontSize:16,textAlign:"center",background:"rgba(255,215,0,0.06)",border:"1px solid rgba(255,215,0,0.3)",color:"#ffd700"})}}/>
+                        {curNum!=null && curNum<25000 && <div style={{fontSize:10,color:"#e74c3c",marginTop:3}}>持ち点は25000以上で入力してください</div>}
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })}
