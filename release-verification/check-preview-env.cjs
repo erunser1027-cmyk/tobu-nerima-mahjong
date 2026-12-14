@@ -5,6 +5,7 @@ const canonicalHttpsOrigin = value => {
   catch { return false; }
 };
 const ok = process.env.VERCEL_ENV === 'preview' &&
+  process.env.VERCEL_GIT_COMMIT_REF === 'verify/tournament-photos-20261215' &&
   process.env.REACT_APP_SUPABASE_URL === staging &&
   process.env.TAIKAI_SUPABASE_URL === staging &&
   !!process.env.REACT_APP_SUPABASE_ANON_KEY &&
