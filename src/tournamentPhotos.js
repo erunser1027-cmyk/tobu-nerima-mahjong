@@ -1,5 +1,6 @@
 export const TOURNAMENT_PHOTO_BUCKET = "tournament-photos";
 export const TOURNAMENT_ALBUM_LIMIT = 20;
+export const TOURNAMENT_SCORE_SHEET_LIMIT = 20;
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_STORED_BYTES = 5 * 1024 * 1024;
 
@@ -49,19 +50,38 @@ export function getTournamentAlbum(photos) {
   return Array.isArray(photos?.album) ? photos.album.filter(photo => photo?.big) : [];
 }
 
+// Read the original single image as well as the new collection.
+export function getTournamentScoreSheets(photos) {
+  const all = [...(Array.isArray(photos?.scoreSheets) ? photos.scoreSheets : []), photos?.scoreSheet];
+  const seen = new Set();
+  return all.filter(photo => {
+    if (!photo?.big || seen.has(photo.big)) return false;
+    seen.add(photo.big);
+    return true;
+  });
+}
+
 export function allTournamentPhotoPaths(photos) {
   return [...new Set(Object.entries(photos || {}).flatMap(([key, value]) =>
-    key === "album" ? getTournamentAlbum(photos).flatMap(photo => photo.paths || []) : (value?.paths || []),
+    key === "album" ? getTournamentAlbum(photos).flatMap(photo => photo.paths || [])
+      : key === "scoreSheets" ? getTournamentScoreSheets(photos).flatMap(photo => photo.paths || [])
+        : (value?.paths || []),
   ))];
 }
 
+const collectionOf = {
+  album: { get: getTournamentAlbum, limit: TOURNAMENT_ALBUM_LIMIT, label: "思い出アルバム" },
+  scoreSheets: { get: getTournamentScoreSheets, limit: TOURNAMENT_SCORE_SHEET_LIMIT, label: "スコア表の画像" },
+};
+
 export function mergeTournamentPhotos(photos, slot, additions) {
-  if (slot === "album") {
-    const album = [...getTournamentAlbum(photos), ...additions];
-    if (album.length > TOURNAMENT_ALBUM_LIMIT) throw new Error(`思い出アルバムは${TOURNAMENT_ALBUM_LIMIT}枚までです。`);
-    return { ...(photos || {}), album };
+  const collection = Object.prototype.hasOwnProperty.call(collectionOf, slot) ? collectionOf[slot] : null;
+  if (collection) {
+    const items = [...collection.get(photos), ...additions];
+    if (items.length > collection.limit) throw new Error(`${collection.label}は${collection.limit}枚までです。`);
+    return { ...(photos || {}), [slot]: items };
   }
-  if (slot !== "scoreSheet" && (!Number.isInteger(slot) || slot < 0)) throw new Error("写真の登録先が不明です。");
+  if (!Number.isInteger(slot) || slot < 0) throw new Error("写真の登録先が不明です。");
   return { ...(photos || {}), [slot]: additions[0] };
 }
 
@@ -104,10 +124,11 @@ export async function saveTournamentPhotos(supabase, tournament, slot, selection
   if (files.some(file => file.size > MAX_FILE_BYTES || (file.type && !file.type.startsWith("image/")))) {
     throw new Error("1枚20MB以下の画像ファイルを選んでください。");
   }
-  if (slot === "album" && files.length + getTournamentAlbum(tournament.result?.photos).length > TOURNAMENT_ALBUM_LIMIT) {
-    throw new Error(`思い出アルバムは${TOURNAMENT_ALBUM_LIMIT}枚までです。`);
+  const collection = Object.prototype.hasOwnProperty.call(collectionOf, slot) ? collectionOf[slot] : null;
+  if (collection && files.length + collection.get(tournament.result?.photos).length > collection.limit) {
+    throw new Error(`${collection.label}は${collection.limit}枚までです。`);
   }
-  if (slot !== "album" && files.length !== 1) throw new Error("写真は1枚ずつ選んでください。");
+  if (!collection && files.length !== 1) throw new Error("写真は1枚ずつ選んでください。");
   mergeTournamentPhotos(tournament.result?.photos, slot, []);
   const bucket = supabase.storage.from(TOURNAMENT_PHOTO_BUCKET);
   const uploaded = [], entries = [];
@@ -118,8 +139,8 @@ export async function saveTournamentPhotos(supabase, tournament, slot, selection
   try {
     for (const file of files) {
       const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), n => n.toString(16).padStart(2, "0")).join("");
-      const base = `t${tournament.id}/p${slot}-${Date.now()}-${id}`;
-      const edge = slot === "scoreSheet" ? 2600 : 1600;
+      const base = `t${tournament.id}/p${slot === "scoreSheets" ? "scoreSheet" : slot}-${Date.now()}-${id}`;
+      const edge = slot === "scoreSheets" ? 2600 : 1600;
       let big = await resize(file, edge, 0.9);
       if (big.size > MAX_STORED_BYTES) big = await resize(file, edge, 0.75);
       const thumb = await resize(file, 480, 0.82);
@@ -151,7 +172,7 @@ export async function saveTournamentPhotos(supabase, tournament, slot, selection
       if (error) throw error;
       writeInFlight = false;
       if (data?.length === 1) {
-        const oldPaths = slot === "album" ? [] : oldPhotos?.[slot]?.paths || [];
+        const oldPaths = collection ? [] : oldPhotos?.[slot]?.paths || [];
         const stillUsed = new Set(allTournamentPhotoPaths(photos));
         const ownPrefix = `t${tournament.id}/`;
         await removeOwned(oldPaths.filter(path => typeof path === "string" && path.startsWith(ownPrefix) && !stillUsed.has(path)));

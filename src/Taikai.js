@@ -4,7 +4,7 @@ import { unlockTournamentAdmin, useTournamentAdmin } from "./tournamentAdminAuth
 import TournamentManualEntry, { TournamentManualResults } from "./TournamentManualEntry";
 import { savePrelimSchedule } from "./tournamentSchedule";
 import { manualResultLineup, validateTournamentChipTotals, tournamentGamePlayers } from "./tournamentManualResult";
-import { allTournamentPhotoPaths, completeTeamRankings, getTournamentAlbum, saveTournamentPhotos, TOURNAMENT_ALBUM_LIMIT, TOURNAMENT_PHOTO_BUCKET, tournamentPhotoPlaces } from "./tournamentPhotos";
+import { allTournamentPhotoPaths, completeTeamRankings, getTournamentAlbum, getTournamentScoreSheets, saveTournamentPhotos, TOURNAMENT_ALBUM_LIMIT, TOURNAMENT_PHOTO_BUCKET, TOURNAMENT_SCORE_SHEET_LIMIT, tournamentPhotoPlaces } from "./tournamentPhotos";
 
 // ========================================================
 // 大会モード（段階1：入場演出・レギュレーション・参加受付・候補日投票）
@@ -2161,8 +2161,8 @@ function TournamentPhotoButton({ t, slot, title, text, uploading, onPhoto, multi
 
 export function TournamentPhotoCollections({ t, isAdmin, uploading, onPhoto, onView }) {
   const photos = t.result?.photos || {}, album = getTournamentAlbum(photos);
-  const scoreSheet = photos.scoreSheet;
-  if (!isAdmin && !album.length && !scoreSheet?.big) return null;
+  const scoreSheets = getTournamentScoreSheets(photos);
+  if (!isAdmin && !album.length && !scoreSheets.length) return null;
   const photoLink = (photo, alt) => (
     <button type="button" title={alt + "を拡大"} onClick={() => onView(photo.big)}
       style={{ display: "block", width: "100%", padding: 0, border: 0, borderRadius: 8, background: "transparent", cursor: "zoom-in", overflow: "hidden" }}>
@@ -2182,11 +2182,16 @@ export function TournamentPhotoCollections({ t, isAdmin, uploading, onPhoto, onV
             onPhoto={onPhoto} multiple disabled={album.length >= TOURNAMENT_ALBUM_LIMIT} />
         </>}
       </section>}
-      {(isAdmin || scoreSheet?.big) && <section className="tk-card" aria-label="スコア表の画像">
+      {(isAdmin || scoreSheets.length > 0) && <section className="tk-card" aria-label="スコア表の画像">
         <h3>📋 スコア表の画像</h3>
-        {scoreSheet?.big ? photoLink(scoreSheet, "大会のスコア表") : <p className="tk-muted">まだスコア表がありません。</p>}
-        {isAdmin && <TournamentPhotoButton t={t} slot="scoreSheet" title="スコア表の画像を登録"
-          text={scoreSheet?.big ? "📷 スコア表を差し替え（運営）" : "📷 スコア表を登録（運営）"} uploading={uploading} onPhoto={onPhoto} />}
+        {scoreSheets.length ? <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(135px, 1fr))", gap: 8 }}>
+          {scoreSheets.map((photo, i) => <div key={photo.big}>{photoLink(photo, `大会のスコア表 ${i + 1}`)}</div>)}
+        </div> : <p className="tk-muted">まだスコア表がありません。</p>}
+        {isAdmin && <>
+          <div className="tk-muted">まとめて追加できます（{scoreSheets.length} / {TOURNAMENT_SCORE_SHEET_LIMIT}枚）。</div>
+          <TournamentPhotoButton t={t} slot="scoreSheets" title="スコア表の画像を追加" text="📷 スコア表を追加（運営）"
+            uploading={uploading} onPhoto={onPhoto} multiple disabled={scoreSheets.length >= TOURNAMENT_SCORE_SHEET_LIMIT} />
+        </>}
       </section>}
     </>
   );
