@@ -9,7 +9,7 @@ const ok = process.env.VERCEL_ENV === 'preview' &&
   process.env.TAIKAI_SUPABASE_URL === staging &&
   !!process.env.REACT_APP_SUPABASE_ANON_KEY &&
   process.env.REACT_APP_SUPABASE_ANON_KEY === process.env.TAIKAI_SUPABASE_PUBLISHABLE_KEY &&
-  canonicalHttpsOrigin(process.env.TAIKAI_APP_ORIGIN) &&
+  (canonicalHttpsOrigin(process.env.TAIKAI_APP_ORIGIN) || /^[a-z0-9-]+\.vercel\.app$/.test(process.env.VERCEL_URL || '')) &&
   !!process.env.TAIKAI_ORGANIZER_EMAIL &&
   !!process.env.TAIKAI_ORGANIZER_UID;
 if (!ok) {

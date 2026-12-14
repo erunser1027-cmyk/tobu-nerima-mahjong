@@ -7,9 +7,14 @@ function makeLoginHandler({ env = process.env, client = createClient } = {}) {
       res.setHeader("Allow", "POST");
       return res.status(405).json({ error: "method_not_allowed" });
     }
-    const { TAIKAI_APP_ORIGIN: origin, TAIKAI_SUPABASE_URL: url,
+    const { TAIKAI_APP_ORIGIN: configuredOrigin, TAIKAI_SUPABASE_URL: url,
       TAIKAI_SUPABASE_PUBLISHABLE_KEY: key, TAIKAI_ORGANIZER_EMAIL: email,
       TAIKAI_ORGANIZER_UID: uid } = env;
+    // Verification branch only: use the immutable Vercel deployment URL.
+    const managedPreview = env.VERCEL_ENV === 'preview' &&
+      url === 'https://ykgrrfxinaxhdrcchqfx.supabase.co' &&
+      /^[a-z0-9-]+\.vercel\.app$/.test(env.VERCEL_URL || '');
+    const origin = configuredOrigin || (managedPreview ? 'https://' + env.VERCEL_URL : '');
     if (!origin || !url || !key || !email || !uid) return res.status(503).json({ error: "not_configured" });
     if (req.headers.origin !== origin) return res.status(403).json({ error: "origin_not_allowed" });
     if ((req.headers["content-type"] || "").split(";")[0].toLowerCase() !== "application/json") {
