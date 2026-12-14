@@ -4,6 +4,7 @@ import { unlockTournamentAdmin, useTournamentAdmin } from "./tournamentAdminAuth
 import TournamentManualEntry, { TournamentManualResults } from "./TournamentManualEntry";
 import { savePrelimSchedule } from "./tournamentSchedule";
 import { manualResultLineup, validateTournamentChipTotals, tournamentGamePlayers } from "./tournamentManualResult";
+import { allTournamentPhotoPaths, completeTeamRankings, getTournamentAlbum, saveTournamentPhotos, TOURNAMENT_ALBUM_LIMIT, TOURNAMENT_PHOTO_BUCKET, tournamentPhotoPlaces } from "./tournamentPhotos";
 
 // ========================================================
 // 大会モード（段階1：入場演出・レギュレーション・参加受付・候補日投票）
@@ -320,8 +321,10 @@ function computeResult({ teams, s, prelimRows, finalists, third, finalGames, thi
     gameMembers(g, teams).every(id => g.raw?.[id] != null && Number.isFinite(Number(g.raw[id]))));
   const highVal = completeRaw ? maxOf("best") : -Infinity;
   const nonFinal = ids.filter(id => !finalists.some(ti => teams[ti].includes(id))).sort((a, b) => ind[a].pts - ind[b].pts);
+  const podium = [fRows[0]?.idx ?? null, fRows[1]?.idx ?? null, thirdIdx];
   return {
-    podium: [fRows[0]?.idx ?? null, fRows[1]?.idx ?? null, thirdIdx],
+    podium,
+    teamRankings: completeTeamRankings(teams, podium, (tRows || []).map(r => r.idx), prelimRows),
     finalRows: fRows.map(r => ({ idx: r.idx, pts: r.pts, chips: r.chips, carry: r.carry })),
     awards: {
       chip: { ids: ids.filter(id => ind[id].chips === chipVal), value: chipVal },
@@ -363,49 +366,10 @@ function coinsOf(id, sessions, raceBets) {
 const predKey = t => `T${t.id}`; // race_bets.session_date に入れる大会の印（日付の形ではないので、いつもの外馬には混ざらない）
 
 // ---- 表彰写真・歴代チャンピオン ----
-const PHOTO_BUCKET = "tournament-photos";
 const PLACE_COLORS = ["#f7cd79", "#cfd8dc", "#d7a173"];
 const MEDALS = ["🥇", "🥈", "🥉"];
-// 写真を縮める（向きはスマホの撮影情報どおり。maxSide＝長い辺のピクセル数）
-async function resizeToBlob(file, maxSide, quality) {
-  let src = null;
-  try { src = await createImageBitmap(file, { imageOrientation: "from-image" }); } catch (e) { src = null; }
-  if (!src) {
-    src = await new Promise((ok, ng) => { const img = new Image(); img.onload = () => ok(img); img.onerror = ng; img.src = URL.createObjectURL(file); });
-  }
-  const w = src.width, h = src.height;
-  const sc = Math.min(1, maxSide / Math.max(w, h));
-  const c = document.createElement("canvas");
-  c.width = Math.round(w * sc); c.height = Math.round(h * sc);
-  const ctx = c.getContext("2d");
-  ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(src, 0, 0, c.width, c.height);
-  return await new Promise(ok => c.toBlob(ok, "image/jpeg", quality));
-}
-// 表彰写真を置く：大きい写真（1600px）と小さい写真（480px）。名前は毎回変えて上書きしない（スマホに1年保存させるため）
-async function uploadPodiumPhoto(t, slot, file) {
-  const base = `t${t.id}/p${slot}-${Date.now()}`;
-  const [big, thumb] = await Promise.all([resizeToBlob(file, 1600, 0.86), resizeToBlob(file, 480, 0.82)]);
-  const up = async (path, blob) => {
-    const { error } = await supabase.storage.from(PHOTO_BUCKET).upload(path, blob, { contentType: "image/jpeg", cacheControl: "31536000", upsert: false });
-    if (error) throw error;
-    return supabase.storage.from(PHOTO_BUCKET).getPublicUrl(path).data.publicUrl;
-  };
-  const bigUrl = await up(`${base}.jpg`, big);
-  const thumbUrl = await up(`${base}-s.jpg`, thumb);
-  const old = t.result?.photos?.[slot];
-  const photos = { ...(t.result?.photos || {}), [slot]: { big: bigUrl, thumb: thumbUrl, paths: [`${base}.jpg`, `${base}-s.jpg`] } };
-  const { error } = await supabase.from("tournaments").update({ result: { ...(t.result || {}), photos }, updated_at: new Date().toISOString() }).eq("id", t.id);
-  if (error) throw error;
-  if (old?.paths) await supabase.storage.from(PHOTO_BUCKET).remove(old.paths); // 古い写真は消す
-}
-// 1〜3位の顔ぶれ（アプリで行った大会はチームから、過去の記録は入力した内容から）
-function podiumOf(t) {
-  const r = t.result || {};
-  if (r.manual) return [0, 1, 2].map(i => ({ ids: r.podiumIds?.[i] || [], names: r.podiumNames?.[i] || [], teamIdx: null }));
-  const teams = t.draw?.teams || [];
-  return (r.podium || []).map(ti => ({ ids: ti == null ? [] : (teams[ti] || []), names: [], teamIdx: ti }));
-}
+const placeColor = i => PLACE_COLORS[i] || "#b9c7d4";
+
 const placeNames = (pl, members) => [...pl.ids.map(id => members.find(m => m.id === id)?.name || "？"), ...pl.names];
 const isHall = t => t.status === "done" && (t.result?.manual ? true : !!(t.result?.podium && t.draw?.teams));
 
@@ -897,7 +861,8 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
   const [photoView, setPhotoView] = useState(null); // 拡大表示する写真のURL
   const [hallView, setHallView] = useState(null);   // 歴代チャンピオンで開いた大会のID
   const [historyEdit, setHistoryEdit] = useState(null); // 直す過去の記録（null＝新しく追加）
-  const [uploading, setUploading] = useState(null); // アップロード中の枠 "大会ID-順位"
+  const [uploading, setUploading] = useState(null);
+  const photoLock = useRef(false);
   const [gameSheet, setGameSheet] = useState(null);
   const [scheduleBusy, setScheduleBusy] = useState(false);
   const scheduleLock = useRef(false);
@@ -1280,7 +1245,7 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
   const reopenTournament = async () => {
     if (manualEntry) return;
     if (!window.confirm("結果の確定を取り消して、決勝中に戻しますか？（点数を直したあと、もう一度「大会終了」を押してください）")) return;
-    const { podium, finalRows: fr, awards, decidedAt, ...rest } = result;
+    const { podium, teamRankings, finalRows: fr, awards, decidedAt, ...rest } = result;
     await supabase.from("tournaments").update({ status: "final", result: rest, updated_at: new Date().toISOString() }).eq("id", cur.id);
     await settlePredictions(null);
     reload();
@@ -1322,18 +1287,20 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
     }
   };
 
-  const onPodiumPhoto = async (t, slot, file) => {
-    if (!file) return;
+  const onTournamentPhotos = async (t, slot, files) => {
+    if (!isAdmin || !files?.length || photoLock.current) return;
+    photoLock.current = true;
     setUploading(`${t.id}-${slot}`);
     try {
-      await uploadPodiumPhoto(t, slot, file);
-      showToast("success", "📷 写真を入れました");
-      reload();
+      await saveTournamentPhotos(supabase, t, slot, files);
+      showToast("success", "📷 写真を保存しました");
+      await reload();
     } catch (e) {
       console.error("photo upload error:", e);
       showToast("error", "⚠️ 写真の保存失敗: " + (e?.message || e));
     } finally {
       setUploading(null);
+      photoLock.current = false;
     }
   };
 
@@ -1548,8 +1515,8 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
           <div className="tk-card" style={{ borderColor: "#f7cd79", boxShadow: "0 0 18px rgba(247,205,121,.35)" }}>
             <div className="tk-kicker" style={{ textAlign: "center" }}>RESULT</div>
             <div className="tk-hero-title" style={{ textAlign: "center", fontSize: 26 }}>結果発表</div>
-            <Podium t={cur} members={members} Av={Av} isAdmin={isAdmin} uploading={uploading} onPhoto={onPodiumPhoto} onView={setPhotoView}
-              label={i => (result.podium[i] == null ? "" : `チーム${TEAM_NAMES[result.podium[i]]}`)}
+            <Podium t={cur} members={members} Av={Av} isAdmin={isAdmin} uploading={uploading} onPhoto={onTournamentPhotos} onView={setPhotoView}
+              prelimRows={standings}
               prize={i => { const p = s.prizes?.[["first", "second", "third"][i]]; return p?.on && Number(p.amount) > 0 ? yen(p.amount) : ""; }} />
             <div className="tk-lbl" style={{ marginTop: 12 }}>個人賞</div>
             {[
@@ -1571,6 +1538,10 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
             )}
             {isAdmin && !manualEntry && <button className="tk-btn sub" style={{ marginTop: 10 }} onClick={reopenTournament}>↩ 結果の確定を取り消す（運営）</button>}
           </div>
+        )}
+
+        {cur?.status === "done" && (
+          <TournamentPhotoCollections t={cur} isAdmin={isAdmin} uploading={uploading} onPhoto={onTournamentPhotos} onView={setPhotoView} />
         )}
 
         {/* 決勝・3位決定戦（段階3b） */}
@@ -2001,7 +1972,7 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
             <h3>👑 歴代チャンピオン</h3>
             {hallOfFame.length === 0 && <div className="tk-muted">まだ記録がありません。</div>}
             {hallOfFame.map(t => {
-              const win = podiumOf(t)[0] || { ids: [], names: [] };
+              const win = tournamentPhotoPlaces(t)[0] || { ids: [], names: [] };
               const ph = t.result?.photos?.[0];
               return (
                 <div key={t.id} className="tk-row" onClick={() => setHallView(t.id)} style={{ padding: "8px 0", borderTop: "1px solid rgba(255,255,255,.08)", cursor: "pointer", alignItems: "center" }}>
@@ -2102,8 +2073,8 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
           const { error } = await supabase.from("tournaments").update({ deleted_at: new Date().toISOString() }).eq("id", t.id);
           if (error) { showToast("error", "⚠️ 削除失敗: " + error.message); return; }
           // 写真も置き場から消す（容量を無駄にしないため）
-          const paths = Object.values(t.result?.photos || {}).flatMap(ph => ph?.paths || []);
-          if (paths.length) await supabase.storage.from(PHOTO_BUCKET).remove(paths);
+          const paths = allTournamentPhotoPaths(t.result?.photos).filter(path => typeof path === "string" && path.startsWith(`t${t.id}/`));
+          if (paths.length) await supabase.storage.from(TOURNAMENT_PHOTO_BUCKET).remove(paths);
           setHallView(null); reload();
         };
         return (
@@ -2112,8 +2083,9 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
               <div className="tk-kicker" style={{ textAlign: "center" }}>CHAMPIONS</div>
               <div className="tk-hero-title" style={{ textAlign: "center", fontSize: 22 }}>{settingsOf(t).edition} {t.name}</div>
               <div className="tk-muted" style={{ textAlign: "center", marginBottom: 8 }}>{fmtDate(String(t.result?.decidedAt || "").slice(0, 10))}{t.result?.manual ? "（過去の記録）" : ""}</div>
-              <Podium t={t} members={members} Av={Av} isAdmin={isAdmin} uploading={uploading} onPhoto={onPodiumPhoto} onView={setPhotoView}
-                label={i => (t.result?.manual ? "" : (t.result?.podium?.[i] == null ? "" : `チーム${TEAM_NAMES[t.result.podium[i]]}`))} prize={() => ""} />
+              <Podium t={t} members={members} Av={Av} isAdmin={isAdmin} uploading={uploading} onPhoto={onTournamentPhotos} onView={setPhotoView}
+                prelimRows={t.draw?.teams ? teamStandings(t.draw.teams, games.filter(g => g.tournament_id === t.id && g.stage === "prelim")) : []} prize={() => ""} />
+              <TournamentPhotoCollections t={t} isAdmin={isAdmin} uploading={uploading} onPhoto={onTournamentPhotos} onView={setPhotoView} />
               {isAdmin && t.result?.manual && <button className="tk-btn sub" style={{ marginTop: 10 }} onClick={() => { setHistoryEdit(t); setHallView(null); setSheet("history"); }}>✏️ この記録を直す（日付・順位のメンバー）（運営）</button>}
               {isAdmin && t.result?.manual && <button className="tk-btn sub" style={{ marginTop: 8, color: "#e74c3c", borderColor: "rgba(231,76,60,.6)" }} onClick={removeRecord}>🗑 この記録を削除（運営）</button>}
               <button className="tk-btn sub" style={{ marginTop: 8 }} onClick={() => setHallView(null)}>閉じる</button>
@@ -2176,32 +2148,70 @@ function DateNote({ cur, isAdmin, showToast, reload }) {
   );
 }
 
-// ---- 表彰台（1位は大きな写真、2・3位は並べて表示。押すと拡大） ----
-function Podium({ t, members, Av, isAdmin, uploading, onPhoto, onView, label, prize }) {
-  const places = podiumOf(t);
+function TournamentPhotoButton({ t, slot, title, text, uploading, onPhoto, multiple = false, disabled = false }) {
+  const busy = uploading === `${t.id}-${slot}`;
+  return (
+    <label className="tk-btn sub" style={{ display: "block", textAlign: "center", marginTop: 6, padding: "6px", fontSize: 11, cursor: uploading || disabled ? "default" : "pointer" }}>
+      {busy ? "保存中..." : text}
+      <input aria-label={title} type="file" accept="image/*" multiple={multiple} style={{ display: "none" }}
+        disabled={Boolean(uploading) || disabled} onChange={e => { const files = Array.from(e.target.files || []); e.target.value = ""; onPhoto(t, slot, files); }} />
+    </label>
+  );
+}
+
+export function TournamentPhotoCollections({ t, isAdmin, uploading, onPhoto, onView }) {
+  const photos = t.result?.photos || {}, album = getTournamentAlbum(photos);
+  const scoreSheet = photos.scoreSheet;
+  if (!isAdmin && !album.length && !scoreSheet?.big) return null;
+  const photoLink = (photo, alt) => (
+    <button type="button" title={alt + "を拡大"} onClick={() => onView(photo.big)}
+      style={{ display: "block", width: "100%", padding: 0, border: 0, borderRadius: 8, background: "transparent", cursor: "zoom-in", overflow: "hidden" }}>
+      <img src={photo.thumb || photo.big} alt={alt} loading="lazy" style={{ display: "block", width: "100%", maxHeight: 320, objectFit: "contain", background: "rgba(0,0,0,.15)" }} />
+    </button>
+  );
+  return (
+    <>
+      {(isAdmin || album.length > 0) && <section className="tk-card" aria-label="思い出アルバム">
+        <h3>📸 思い出アルバム</h3>
+        {album.length ? <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(100px, 1fr))", gap: 8 }}>
+          {album.map((photo, i) => <div key={photo.id || photo.big}>{photoLink(photo, `思い出の写真 ${i + 1}`)}</div>)}
+        </div> : <p className="tk-muted">まだ写真がありません。</p>}
+        {isAdmin && <>
+          <div className="tk-muted">写真はまとめて選べます（{album.length} / {TOURNAMENT_ALBUM_LIMIT}枚）。</div>
+          <TournamentPhotoButton t={t} slot="album" title="思い出アルバムに写真を追加" text="📷 写真を追加（運営）" uploading={uploading}
+            onPhoto={onPhoto} multiple disabled={album.length >= TOURNAMENT_ALBUM_LIMIT} />
+        </>}
+      </section>}
+      {(isAdmin || scoreSheet?.big) && <section className="tk-card" aria-label="スコア表の画像">
+        <h3>📋 スコア表の画像</h3>
+        {scoreSheet?.big ? photoLink(scoreSheet, "大会のスコア表") : <p className="tk-muted">まだスコア表がありません。</p>}
+        {isAdmin && <TournamentPhotoButton t={t} slot="scoreSheet" title="スコア表の画像を登録"
+          text={scoreSheet?.big ? "📷 スコア表を差し替え（運営）" : "📷 スコア表を登録（運営）"} uploading={uploading} onPhoto={onPhoto} />}
+      </section>}
+    </>
+  );
+}
+
+// ---- 全チームの順位写真（1位は大きな写真、残りは並べて表示） ----
+export function Podium({ t, members, Av, isAdmin, uploading, onPhoto, onView, prelimRows, prize }) {
+  const places = tournamentPhotoPlaces(t, prelimRows);
   const photos = t.result?.photos || {};
-  const PhotoBtn = ({ slot }) => {
-    if (!isAdmin) return null;
-    const busy = uploading === `${t.id}-${slot}`;
-    return (
-      <label className="tk-btn sub" style={{ display: "block", textAlign: "center", marginTop: 6, padding: "6px", fontSize: 11, cursor: busy ? "default" : "pointer" }}>
-        {busy ? "保存中..." : photos[slot] ? "📷 写真を差し替え（運営）" : "📷 写真を入れる（運営）"}
-        <input type="file" accept="image/*" style={{ display: "none" }} disabled={busy} onChange={e => { onPhoto(t, slot, e.target.files?.[0]); e.target.value = ""; }} />
-      </label>
-    );
-  };
+  const PhotoBtn = ({ slot }) => isAdmin && <TournamentPhotoButton t={t} slot={slot}
+    title={`${slot + 1}位の写真を登録`} text={photos[slot] ? "📷 写真を差し替え（運営）" : "📷 写真を入れる（運営）"}
+    uploading={uploading} onPhoto={onPhoto} />;
   const Names = ({ i }) => {
     const pl = places[i]; if (!pl) return null;
+    const label = pl.teamIdx == null ? "" : `チーム${TEAM_NAMES[pl.teamIdx] ?? pl.teamIdx + 1}`;
     return (
       <div style={{ textAlign: "center", marginTop: 6 }}>
-        {label(i) && <div style={{ fontFamily: "Dela Gothic One, sans-serif", color: PLACE_COLORS[i], fontSize: i === 0 ? 16 : 13 }}>{label(i)}</div>}
+        {label && <div style={{ fontFamily: "Dela Gothic One, sans-serif", color: placeColor(i), fontSize: i === 0 ? 16 : 13 }}>{label}</div>}
         <div style={{ display: "flex", justifyContent: "center", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
           {pl.ids.map(id => { const m = members.find(x => x.id === id); return (
             <span key={id} className="tk-row" style={{ gap: 4 }}><span style={{ flexShrink: 0 }}><Av m={m} sz={i === 0 ? 26 : 20} /></span><span style={{ fontSize: i === 0 ? 14 : 12, fontWeight: 700 }}>{m?.name || "？"}</span></span>
           ); })}
           {pl.names.map((n, k) => <span key={`n${k}`} style={{ fontSize: i === 0 ? 14 : 12, fontWeight: 700 }}>{n}</span>)}
         </div>
-        {prize(i) && <div style={{ color: PLACE_COLORS[i], fontWeight: 700, fontSize: 12, marginTop: 2 }}>{prize(i)}</div>}
+        {prize(i) && <div style={{ color: placeColor(i), fontWeight: 700, fontSize: 12, marginTop: 2 }}>{prize(i)}</div>}
       </div>
     );
   };
@@ -2219,18 +2229,19 @@ function Podium({ t, members, Av, isAdmin, uploading, onPhoto, onView, label, pr
           <PhotoBtn slot={0} />
         </div>
       )}
-      {/* 2位・3位：並べて表示 */}
+      {/* 2位以降：並べて表示 */}
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 8 }}>
-        {[1, 2].map(i => places[i] && (places[i].ids.length || places[i].names.length) ? (
-          <div key={i} style={{ padding: 6, borderRadius: 12, border: `1px solid ${PLACE_COLORS[i]}`, background: "rgba(255,255,255,.04)" }}>
-            <div style={{ textAlign: "center", fontSize: 20 }}>{MEDALS[i]}</div>
+        {places.slice(1).map((place, offset) => ({ place, i: offset + 1 })).filter(({ place, i }) => place.ids.length || place.names.length || place.unknown || photos[i]).map(({ place, i }) => (
+          <div key={i} style={{ padding: 6, borderRadius: 12, border: `1px solid ${placeColor(i)}`, background: "rgba(255,255,255,.04)" }}>
+            <div style={{ textAlign: "center", fontSize: 15, fontWeight: 700 }}>{MEDALS[i] ? MEDALS[i] + " " : ""}{i + 1}位</div>
             {photos[i]
               ? <img src={photos[i].thumb} alt={`${i + 1}位`} loading="lazy" onClick={() => onView(photos[i].big)} style={{ display: "block", width: "100%", aspectRatio: "4/3", objectFit: "cover", borderRadius: 8, cursor: "zoom-in" }} />
               : <div style={{ aspectRatio: "4/3", borderRadius: 8, border: "1px dashed rgba(255,255,255,.25)", display: "flex", alignItems: "center", justifyContent: "center", color: "#888", fontSize: 11 }}>{i + 1}位の写真</div>}
             <Names i={i} />
+            {place.unknown && <div className="tk-muted" style={{ textAlign: "center", fontSize: 11 }}>チーム名の記録なし</div>}
             <PhotoBtn slot={i} />
           </div>
-        ) : <div key={i} />)}
+        ))}
       </div>
     </div>
   );
