@@ -12,13 +12,19 @@ const isPlaceholder = g => g.status !== "done" &&
 const atSlot = (g, slot) => g.stage === slot.stage &&
   Number(g.round) === Number(slot.round) && Number(g.table_no) === Number(slot.table_no);
 const emptySeat = () => ({ id: "", score: "", yakuman: false });
-const parseScore = value => {
-  const s = String(value ?? "").normalize("NFKC").replace(/−/g, "-").trim();
-  if (!/^[+-]?\d+(?:\.\d)?$/.test(s)) return null;
+const normalizeScore = value => String(value ?? "").normalize("NFKC").replace(/−/g, "-").trim();
+const maxScoreTenths = 1000000;
+const parseScore = (value, recordedScore) => {
+  const s = normalizeScore(value);
+  const integer = /^[+-]?\d+$/.test(s);
+  // 小数があった既存の成績は、本人の元の値を変更しない場合に限り保持する。
+  const unchangedLegacy = typeof recordedScore === "number" && !Number.isInteger(recordedScore) &&
+    /^[+-]?\d+\.\d$/.test(s) && Number(s) === recordedScore;
+  if (!integer && !unchangedLegacy) return null;
   const n = Math.round(Number(s) * 10);
-  return Number.isSafeInteger(n) && Math.abs(n) <= 1000000 ? n : null;
+  return Number.isSafeInteger(n) && Math.abs(n) <= maxScoreTenths ? n : null;
 };
-const scoreLabel = n => (n > 0 ? "+" : "") + Number(n).toFixed(1);
+const scoreLabel = n => (n > 0 ? "+" : "") + Number(n);
 
 export function TournamentManualResults({ games, members, onEdit }) {
   const records = games.filter(g => g.status === "done").sort((a, b) =>
@@ -117,11 +123,11 @@ function previewGame(sheet, teams) {
   const seats = rows.map(r => r.id);
   const team_idx = [...new Set(seats.map(id => teams.findIndex(tm => tm.includes(id))))];
   if (team_idx.includes(-1) || new Set(seats).size !== 4) return { error: "実際に対局した別々の4人を選んでください。" };
-  const scores = rows.map(r => parseScore(r.score));
-  if (scores.some(n => n === null)) return { error: "スコアを小数第1位まで入力してください。4人目は自動計算できます。" };
-  const total = scores.reduce((n, v) => n + v, 0);
-  if (total !== 0) return { error: "4人のスコアの合計は0.0必要です（現在 " + scoreLabel(total / 10) + "）。" };
   const original = sheet.original;
+  const scores = rows.map(r => parseScore(r.score, original?.points?.[r.id]));
+  if (scores.some(n => n === null)) return { error: "スコアは整数で入力してください。3人分を入力すると残り1人を自動計算できます。" };
+  const total = scores.reduce((n, v) => n + v, 0);
+  if (total !== 0) return { error: "4人のスコアの合計は0にしてください（現在 " + scoreLabel(total / 10) + "）。" };
   const samePlayers = original && !isPlaceholder(original) && seats.every(id => players(original, teams).includes(id));
   // 元の素点が残っている同じ4人の記録だけ保持。スコアから素点は捏造しない。
   const raw = samePlayers ? original.raw || {} : {};
@@ -177,10 +183,12 @@ export default function TournamentManualEntry({ tournament, isAdmin, games, team
   const placeholder = !original ? records.find(g => atSlot(g, sheet) && isPlaceholder(g)) : undefined;
   const target = original || placeholder;
   const { game, error } = previewGame({ ...sheet, original: target }, teams);
-  const firstThree = rows.slice(0, 3).map(r => parseScore(r.score));
-  const fourthScore = firstThree.some(v => v === null) ? null : -firstThree.reduce((sum, v) => sum + v, 0);
-  const canCalculateFourth = rows.every(r => r.id !== "") && new Set(rows.map(r => r.id)).size === 4 &&
-    fourthScore !== null && Math.abs(fourthScore) <= 1000000;
+  const blankRows = rows.map((r, i) => normalizeScore(r.score) === "" ? i : -1).filter(i => i >= 0);
+  const blankIndex = blankRows.length === 1 ? blankRows[0] : -1;
+  const entered = rows.filter((_, i) => i !== blankIndex).map(r => parseScore(r.score));
+  const missingScore = blankIndex >= 0 && entered.every(v => v !== null) ? -entered.reduce((sum, v) => sum + v, 0) : null;
+  const canCalculate = rows.every(r => r.id !== "") && new Set(rows.map(r => r.id)).size === 4 &&
+    missingScore !== null && Math.abs(missingScore) <= maxScoreTenths;
   const warning = error || checkGame(game, target, records, teams);
   const name = id => members.find(m => m.id === id)?.name || "ID " + id;
   const patch = fields => { setFailure(""); setSheet({ ...sheet, ...fields }); };
@@ -244,7 +252,7 @@ export default function TournamentManualEntry({ tournament, isAdmin, games, team
         </details>
       )}
       {target && isPlaceholder(target) && <p className="tk-muted">この卓には予定だけが入っています。実際に対局した4人で登録できます。</p>}
-      <div className="tk-muted">席順の入力は不要です。ウマ込みのスコアを入力（4人の合計0.0）。ウマは再計算しません。チップは大会通算で別に入力します。</div>
+      <div className="tk-muted">席順の入力は不要です。ウマ込みのスコアを整数で入力してください（合計0）。3人分を入力すると、空いている1人を自動計算できます。チップは大会通算で別に入力します。</div>
       {rows.map((r, i) => (
         <div key={i} style={{ padding: "8px 0", borderBottom: "1px solid rgba(255,255,255,.1)" }}>
           <div className="tk-row" style={{ marginBottom: 4 }}>
@@ -253,19 +261,19 @@ export default function TournamentManualEntry({ tournament, isAdmin, games, team
               <option value="">選手を選択</option>
               {teams.map((tm, ti) => tm.map(id => <option key={id} value={id}>{teamName(ti)}・{name(id)}</option>))}
             </select>
-            {game && <strong>{game.points[r.id] > 0 ? "+" : ""}{game.points[r.id].toFixed(1)}pt</strong>}
+            {game && <strong>{scoreLabel(game.points[r.id])}pt</strong>}
           </div>
           <div className="tk-row">
-            <input className="tk-in" aria-label={rowsLabels[i] + "のスコア"} disabled={r.id === ""} inputMode="decimal" placeholder="例 +35.4" style={{ flex: 1, minWidth: 0 }} value={r.score} onChange={e => setSeat(i, { score: e.target.value.normalize("NFKC").replace(/−/g, "-") })} />
+            <input className="tk-in" aria-label={rowsLabels[i] + "のスコア"} disabled={r.id === ""} inputMode="numeric" placeholder="例 +35" style={{ flex: 1, minWidth: 0 }} value={r.score} onChange={e => setSeat(i, { score: e.target.value.normalize("NFKC").replace(/−/g, "-") })} />
             <button type="button" className="tk-btn sub" aria-label={rowsLabels[i] + "の符号を反転"} disabled={r.id === ""} style={{ width: 40, padding: 7 }} onClick={() => setSeat(i, { score: r.score.startsWith("-") ? r.score.slice(1) : "-" + r.score.replace(/^\+/, "") })}>±</button>
             <label className="tk-row" style={{ gap: 3, fontSize: 12 }}>
               <input aria-label={rowsLabels[i] + "の役満"} type="checkbox" disabled={r.id === ""} checked={r.yakuman} onChange={e => setSeat(i, { yakuman: e.target.checked })} />役満
             </label>
           </div>
-          {i === 3 && <button type="button" className="tk-btn sub" style={{ marginTop: 6 }} disabled={!canCalculateFourth}
-            onClick={() => setSeat(3, { score: scoreLabel(fourthScore / 10) })}>4人目を自動計算</button>}
         </div>
       ))}
+      <button type="button" className="tk-btn sub" style={{ marginTop: 6 }} disabled={!canCalculate}
+        onClick={() => { if (canCalculate) setSeat(blankIndex, { score: scoreLabel(missingScore / 10) }); }}>未入力の1人を自動計算</button>
       {warning && <div className="tk-muted" style={{ marginTop: 6 }}>{warning}</div>}
       {failure && <div role="alert" style={{ fontSize: 13, color: "#ffab98", marginTop: 6 }}>{failure}</div>}
       <button type="button" className="tk-btn" style={{ marginTop: 8 }} disabled={busy || !!warning} onClick={save}>

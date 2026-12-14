@@ -107,7 +107,7 @@ test("登録済みの半荘とスコアを一覧し、その卓の修正画面�
   const list = await screen.findByRole("region", { name: "登録済みの試合結果" });
   expect(within(list).getByRole("heading")).toHaveTextContent("2件");
   const final = within(list).getByText("決勝 第1回戦・卓1").closest("article");
-  expect(within(final).getByText("-20.0")).toBeVisible();
+  expect(within(final).getByText("-20")).toBeVisible();
   fireEvent.click(within(final).getByRole("button", { name: "決勝 第1回戦・卓1を修正" }));
   expect(screen.getByRole("combobox", { name: "対局種別" })).toHaveValue("final");
   expect(screen.getByRole("textbox", { name: "1人目のスコア" })).toHaveValue("40");
@@ -123,15 +123,16 @@ test("大会タブから、未入力の自動卓を開き、席順なしで実�
   expect(screen.queryByLabelText("東の選手")).not.toBeInTheDocument();
   [1, 2, 3, 4].forEach((id, i) => {
     fireEvent.change(screen.getByLabelText((i + 1) + "人目の選手"), { target: { value: String(id) } });
-    if (i < 3) fireEvent.change(screen.getByLabelText((i + 1) + "人目のスコア"), { target: { value: [40, 10, -20][i] } });
+    if (i !== 0) fireEvent.change(screen.getByLabelText((i + 1) + "人目のスコア"), { target: { value: [40, 10, -20, -30][i] } });
   });
-  fireEvent.click(screen.getByRole("button", { name: "4人目を自動計算" }));
+  fireEvent.click(screen.getByRole("button", { name: "未入力の1人を自動計算" }));
+  expect(screen.getByLabelText("1人目のスコア")).toHaveValue("+40");
   fireEvent.click(screen.getByRole("button", { name: "この半荘を登録" }));
   await waitFor(() => expect(writes).toHaveLength(1));
   expect(writes[0]).toMatchObject({ table: "tournament_games", patch: { seats: null, status: "done", points: { 1: 40, 2: 10, 3: -20, 4: -30 } } });
   const list = screen.getByRole("region", { name: "登録済みの試合結果" });
   await waitFor(() => expect(within(list).getByRole("heading")).toHaveTextContent("1件"));
-  expect(within(list).getByText("+40.0")).toBeInTheDocument();
+  expect(within(list).getByText("+40")).toBeInTheDocument();
 });
 
 test("古い端末の解除情報だけでは大会の手入力を開けない", async () => {
@@ -180,7 +181,7 @@ test("運営メニューはサーバーが認めたセッションでだけ開�
       fireEvent.change(screen.getByLabelText((i + 1) + "人目の選手"), { target: { value: String(id) } });
       if (i < 3) fireEvent.change(screen.getByLabelText((i + 1) + "人目のスコア"), { target: { value: [40, 10, -20][i] } });
     });
-    fireEvent.click(screen.getByRole("button", { name: "4人目を自動計算" }));
+    fireEvent.click(screen.getByRole("button", { name: "未入力の1人を自動計算" }));
     fireEvent.click(screen.getByRole("button", { name: "この半荘を登録" }));
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0].patch).toMatchObject({ seats: null, status: "done", points: { 1: 40, 2: 10, 3: -20, 4: -30 } });

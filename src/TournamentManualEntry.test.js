@@ -1,6 +1,6 @@
 import React from "react";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import TournamentManualEntry from "./TournamentManualEntry";
+import TournamentManualEntry, { TournamentManualResults } from "./TournamentManualEntry";
 
 const teams = [[1, 2], [3, 4], [5, 6], [7, 8]];
 const members = teams.flat().map(id => ({ id, name: "選手" + id }));
@@ -163,24 +163,52 @@ test("既存チップを残すため対象者を別人に変更しない", () =>
   expect(db.update).not.toHaveBeenCalled();
 });
 
-test("3人分を入力し、自動計算ボタンで4人目の精算済みスコアを0.0合計にする", async () => {
+test.each([0, 1, 2, 3])("空欄がどの枠（%i）でも、他の3人から自動計算", async missing => {
   const { db } = setup();
-  fill([1, 3, 2, 4], ["+35.4", "+12.3", "-8.2", ""]);
+  const ids = [1, 3, 2, 4];
+  const scores = [35, 12, -8, -39];
+  fill(ids, scores.map((value, i) => i === missing ? "" : String(value)));
   expect(screen.getByRole("button", { name: "この半荘を登録" })).toBeDisabled();
-  fireEvent.click(screen.getByRole("button", { name: "4人目を自動計算" }));
-  expect(screen.getByLabelText("4人目のスコア")).toHaveValue("-39.5");
+  const calculate = screen.getByRole("button", { name: "未入力の1人を自動計算" });
+  fireEvent.click(calculate);
+  expect(screen.getByLabelText((missing + 1) + "人目のスコア")).toHaveValue((scores[missing] > 0 ? "+" : "") + scores[missing]);
+  expect(calculate).toBeDisabled();
   save();
-  await waitFor(() => expect(db.insert).toHaveBeenCalledWith(expect.objectContaining({ points: { 1: 35.4, 3: 12.3, 2: -8.2, 4: -39.5 }, raw: {} })));
+  await waitFor(() => expect(db.insert).toHaveBeenCalledWith(expect.objectContaining({ points: { 1: 35, 3: 12, 2: -8, 4: -39 }, raw: {} })));
 });
 
-test("先の3人に未入力がある間は自動計算できない", () => {
+test("空欄が2つ以上または入力済みの値が小数なら自動計算できず、ゼロは整数で入る", () => {
   setup();
-  fill([1, 3, 2, 4], ["0.1", "", "-0.3", ""]);
-  expect(screen.getByRole("button", { name: "4人目を自動計算" })).toBeDisabled();
-  change("2人目のスコア", "0.2");
-  fireEvent.click(screen.getByRole("button", { name: "4人目を自動計算" }));
-  expect(screen.getByLabelText("4人目のスコア")).toHaveValue("0.0");
+  fill([1, 3, 2, 4], ["1.1", "", "-3", ""]);
+  const calculate = screen.getByRole("button", { name: "未入力の1人を自動計算" });
+  expect(calculate).toBeDisabled();
+  change("2人目のスコア", "2");
+  expect(calculate).toBeDisabled();
+  change("1人目のスコア", "1");
+  fireEvent.click(calculate);
+  expect(screen.getByLabelText("4人目のスコア")).toHaveValue("0");
+  expect(screen.getByLabelText("4人目のスコア")).toHaveAttribute("inputmode", "numeric");
 });
+
+test("過去の小数を勝手に丸めず、以前の値のまま他の項目だけ修正できる", async () => {
+  const fractions = { 1: 30.5, 3: 10, 2: -10, 4: -30.5 };
+  const { db } = setup([{ ...existing, points: fractions }], { props: { initialGameId: existing.id } });
+  expect(screen.getByLabelText("1人目のスコア")).toHaveValue("30.5");
+  change("1人目のスコア", "30.6");
+  expect(screen.getByRole("button", { name: "この卓の記録を更新" })).toBeDisabled();
+  change("1人目のスコア", "30.5");
+  fireEvent.click(screen.getByLabelText("1人目の役満"));
+  save();
+  await waitFor(() => expect(db.update).toHaveBeenCalledWith(expect.objectContaining({ points: fractions, yakuman: [1, 3] })));
+});
+
+test("登録済み一覧の整数に .0 を足さず、過去の小数は表示する", () => {
+  render(<TournamentManualResults members={members} games={[{ ...existing, points: { 1: 30.5, 3: 10, 2: -10, 4: -30.5 } }]} />);
+  expect(screen.getByText("+10")).toBeInTheDocument();
+  expect(screen.getByText("+30.5")).toBeInTheDocument();
+  expect(screen.queryByText("+10.0")).not.toBeInTheDocument();
+});
+
 test("登録済みの卓を避けて次の番号を提案し、区分を変えると卓を切り替える", () => {
   setup([existing, { ...existing, id: 50, table_no: 2 }]);
   expect(screen.getByLabelText("回戦と卓")).toHaveTextContent("第2回戦・卓1");
