@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { supabase } from "./supabase";
+import TournamentManualEntry, { TournamentManualResults } from "./TournamentManualEntry";
+import { savePrelimSchedule } from "./tournamentSchedule";
+import { manualResultLineup, validateTournamentChipTotals } from "./tournamentManualResult";
 
 // ========================================================
 // 大会モード（段階1：入場演出・レギュレーション・参加受付・候補日投票）
@@ -268,10 +271,11 @@ function teamStandings(teams, games) {
 function indivStats(ids, games) {
   const out = Object.fromEntries(ids.map(id => [id, { pts: 0, chips: 0, best: null, yakuman: 0, games: 0 }]));
   games.filter(g => g.status === "done").forEach(g => {
-    Object.keys(g.raw || {}).forEach(k => {
+    [...new Set([...Object.keys(g.points || {}), ...Object.keys(g.raw || {})])].forEach(k => {
       const id = Number(k); const o = out[id]; if (!o) return;
       o.games += 1; o.pts += Number(g.points?.[k] || 0); o.chips += Number(g.chips?.[k] || 0);
-      const rv = Number(g.raw[k]); if (o.best === null || rv > o.best) o.best = rv;
+      const raw = g.raw?.[k];
+      if (raw != null && Number.isFinite(Number(raw)) && (o.best === null || Number(raw) > o.best)) o.best = Number(raw);
     });
     (g.yakuman || []).forEach(id => { if (out[id]) out[id].yakuman += 1; });
   });
@@ -283,14 +287,18 @@ const fmtPt = v => `${v > 0 ? "+" : ""}${Number(v).toFixed(1)}`;
 // ---- 決勝・3位決定戦・結果（段階3b） ----
 const CARRY = { none: 0, all: 1, half: 0.5 };
 // 決勝などの順位：持ち越し分（予選の順位点×割合）＋その段階の順位点。同点は大会通算チップ
-function stageStandings(teamIdxs, teams, games, base = {}) {
+function stageStandings(teamIdxs, teams, games, base = {}, chipTotals = null) {
   const rows = teamIdxs.map(i => ({ idx: i, members: teams[i], carry: base[i]?.pts || 0, pts: base[i]?.pts || 0, chips: base[i]?.chips || 0, played: 0 }));
   games.filter(g => g.status === "done").forEach(g => g.team_idx.forEach(ti => {
     const r = rows.find(x => x.idx === ti); if (!r) return;
     r.played += 1;
     teams[ti].forEach(id => { r.pts += Number(g.points?.[id] || 0); r.chips += Number(g.chips?.[id] || 0); });
   }));
-  rows.forEach(r => { r.pts = Math.round(r.pts * 10) / 10; r.carry = Math.round(r.carry * 10) / 10; });
+  rows.forEach(r => {
+    r.pts = Math.round(r.pts * 10) / 10;
+    r.carry = Math.round(r.carry * 10) / 10;
+    if (chipTotals) r.chips = teams[r.idx].reduce((total, id) => total + chipTotals[id], 0);
+  });
   return rows.sort((a, b) => (b.pts - a.pts) || (b.chips - a.chips));
 }
 function carryBase(prelimRows, idxs, factor) {
@@ -299,23 +307,26 @@ function carryBase(prelimRows, idxs, factor) {
   return b;
 }
 // 大会結果：表彰台と個人賞
-function computeResult({ teams, s, prelimRows, finalists, third, finalGames, thirdGames, allGames }) {
+function computeResult({ teams, s, prelimRows, finalists, third, finalGames, thirdGames, allGames, chipTotals = null, thirdOverride = null }) {
   const factor = CARRY[s.carryOver] ?? 0;
-  const fRows = stageStandings(finalists, teams, finalGames, carryBase(prelimRows, finalists, factor));
-  const tRows = third ? stageStandings(third, teams, thirdGames, carryBase(prelimRows, third, factor)) : null;
-  const thirdIdx = tRows ? tRows[0].idx : (prelimRows.find(r => !finalists.includes(r.idx))?.idx ?? null);
+  const fRows = stageStandings(finalists, teams, finalGames, carryBase(prelimRows, finalists, factor), chipTotals);
+  const tRows = third ? stageStandings(third, teams, thirdGames, carryBase(prelimRows, third, factor), chipTotals) : null;
+  const thirdIdx = tRows ? tRows[0].idx : (thirdOverride ?? prelimRows.find(r => !finalists.includes(r.idx))?.idx ?? null);
   const ids = teams.flat();
   const ind = indivStats(ids, allGames);
+  if (chipTotals) ids.forEach(id => { ind[id].chips = chipTotals[id]; });
   const maxOf = key => Math.max(...ids.map(id => ind[id][key] ?? -Infinity));
   const chipVal = maxOf("chips");
-  const highVal = maxOf("best");
+  const completeRaw = !chipTotals || allGames.filter(g => g.status === "done").every(g =>
+    gameMembers(g, teams).every(id => g.raw?.[id] != null && Number.isFinite(Number(g.raw[id]))));
+  const highVal = completeRaw ? maxOf("best") : -Infinity;
   const nonFinal = ids.filter(id => !finalists.some(ti => teams[ti].includes(id))).sort((a, b) => ind[a].pts - ind[b].pts);
   return {
     podium: [fRows[0]?.idx ?? null, fRows[1]?.idx ?? null, thirdIdx],
     finalRows: fRows.map(r => ({ idx: r.idx, pts: r.pts, chips: r.chips, carry: r.carry })),
     awards: {
       chip: { ids: ids.filter(id => ind[id].chips === chipVal), value: chipVal },
-      high: { ids: ids.filter(id => ind[id].best === highVal), value: highVal },
+      high: Number.isFinite(highVal) ? { ids: ids.filter(id => ind[id].best === highVal), value: highVal } : null,
       booby: nonFinal.length >= 2 ? { ids: [nonFinal[1]], value: ind[nonFinal[1]].pts } : null,
       yakuman: ids.filter(id => ind[id].yakuman > 0).map(id => ({ id, count: ind[id].yakuman })),
     },
@@ -888,7 +899,15 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
   const [hallView, setHallView] = useState(null);   // 歴代チャンピオンで開いた大会のID
   const [historyEdit, setHistoryEdit] = useState(null); // 直す過去の記録（null＝新しく追加）
   const [uploading, setUploading] = useState(null); // アップロード中の枠 "大会ID-順位"
-  const [gameSheet, setGameSheet] = useState(null); // 点数を入力する対局
+  const [gameSheet, setGameSheet] = useState(null);
+  const [scheduleBusy, setScheduleBusy] = useState(false);
+  const scheduleLock = useRef(false);
+  const [manualBusy, setManualBusy] = useState(false);
+  const [manualGameToEdit, setManualGameToEdit] = useState(null);
+  const [manualThirdOverride, setManualThirdOverride] = useState({});
+  const [manualFinalChecking, setManualFinalChecking] = useState(false);
+  const manualFinalizeLock = useRef(false);
+  const manualLock = useRef(false); // 点数を入力する対局
 
   // ---- データ ----
   const reload = useCallback(async () => {
@@ -1104,10 +1123,14 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
   // ---- 予選（段階3a） ----
   const rule = ruleOf(s);
   const tGames = cur ? games.filter(g => g.tournament_id === cur.id) : [];
+  const manualEntry = cur?.result?.manualEntry;
+  const manualActive = manualEntry?.active === true;
+  const manualTotals = manualEntry && teams ? validateTournamentChipTotals(teams.flat(), manualEntry.chipTotals) : null;
   const prelimGames = tGames.filter(g => g.stage === "prelim");
-  const inProgress = ["prelim", "final", "done"].includes(cur?.status);
+  const inProgress = (!manualActive || isAdmin) && ["prelim", "final", "done"].includes(cur?.status);
   const standings = teams ? teamStandings(teams, prelimGames) : [];
   const indiv = teams ? indivStats(teams.flat(), tGames) : {};
+  if (manualTotals) Object.keys(indiv).forEach(id => { indiv[id].chips = manualTotals[id]; });
   // 速報ボード：進み具合・前の回戦からの順位変動・点差
   const prelimRounds = [...new Set(prelimGames.map(g => g.round))].sort((a, b) => a - b);
   const roundDone = rd => prelimGames.filter(g => g.round === rd).every(g => g.status === "done");
@@ -1122,21 +1145,22 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
   // 席（東南西北）が決まっているか。当日くじのときは、点数を入れるまで卓のメンバーだけ決まっていて席は未定
   const seatFixed = g => !!g.seats && (s.seatMode === "auto" || g.status === "done" || !canSplitTables(teams));
   const fin = Number(s.finalists || 2);
-  const myNext = teams ? prelimGames.find(g => g.status !== "done" && gameMembers(g, teams).includes(selfId)) : null;
-  const canInput = g => isAdmin || (!!teams && gameMembers(g, teams).includes(selfId)); // その卓の4人と運営は、入力済みでも修正できる
+  const myNext = teams && !manualEntry ? prelimGames.find(g => g.status !== "done" && gameMembers(g, teams).includes(selfId)) : null;
+  const canInput = g => !manualEntry && (isAdmin || (!!teams && gameMembers(g, teams).includes(selfId))); // その卓の4人と運営は、入力済みでも修正できる
   // ---- 決勝・3位決定戦・結果（段階3b） ----
   const result = cur?.result || {};
   const finalGames = tGames.filter(g => g.stage === "final");
   const thirdGames = tGames.filter(g => g.stage === "third");
   const factor = CARRY[effCarry] ?? 0;
-  const finalRows = result.finalists && teams ? stageStandings(result.finalists, teams, finalGames, carryBase(standings, result.finalists, factor)) : [];
-  const thirdRows = result.third && teams ? stageStandings(result.third, teams, thirdGames, carryBase(standings, result.third, factor)) : [];
+  const finalRows = result.finalists && teams ? stageStandings(result.finalists, teams, finalGames, carryBase(standings, result.finalists, factor), manualTotals) : [];
+  const thirdRows = result.third && teams ? stageStandings(result.third, teams, thirdGames, carryBase(standings, result.third, factor), manualTotals) : [];
   const nowTop = standings.slice(0, 2).map(r => r.idx);
   const finalistsChanged = !!result.finalists && (nowTop.length === 2) && (nowTop.some(i => !result.finalists.includes(i)));
   const allPrelimDone = prelimGames.length > 0 && prelimGames.every(g => g.status === "done");
   const allFinalDone = finalGames.length > 0 && finalGames.every(g => g.status === "done") && thirdGames.every(g => g.status === "done");
-  const myNextAny = teams ? [...prelimGames, ...finalGames, ...thirdGames].find(g => g.status !== "done" && gameMembers(g, teams).includes(selfId)) : null;
+  const myNextAny = teams && !manualEntry ? [...prelimGames, ...finalGames, ...thirdGames].find(g => g.status !== "done" && gameMembers(g, teams).includes(selfId)) : null;
   const startFinal = async () => {
+    if (manualEntry) return;
     if (!allPrelimDone) { showToast("error", "⚠️ 予選に未入力の卓があります"); return; }
     if (standings.length < 2) return;
     if (Number(s.finalists || 2) !== 2) { showToast("error", "⚠️ 決勝は2チーム（1卓）のみ対応しています。決勝進出数を2にしてください"); return; }
@@ -1162,8 +1186,89 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
     await supabase.from("tournaments").update({ status: "prelim", result: {}, updated_at: new Date().toISOString() }).eq("id", cur.id);
     reload();
   };
+  const manualEligible = !!(isAdmin && teams?.length && cur && ["closed", "prelim", "final", "done"].includes(cur.status) &&
+    (cur.status === "done" || !s.eventDate || s.eventDate <= todayStr()));
+  const manualLineup = manualActive && teams ? manualResultLineup(teams, tGames) : null;
+  const remainingTeams = manualLineup?.finalists ? standings.filter(r => !manualLineup.finalists.includes(r.idx)) : [];
+  const thirdTies = manualLineup?.finalists && !manualLineup.third && remainingTeams.length > 1
+    ? remainingTeams.filter(r => r.pts === remainingTeams[0].pts) : [];
+  const thirdChoice = manualThirdOverride[cur?.id];
+  const needsThirdChoice = thirdTies.length > 1;
+  const manualPreview = manualLineup?.finalists && manualTotals &&
+      (!needsThirdChoice || thirdTies.some(r => r.idx === thirdChoice)) ? computeResult({
+    teams, s: { ...s, carryOver: effCarry }, prelimRows: standings, ...manualLineup,
+    finalGames, thirdGames, allGames: tGames, chipTotals: manualTotals,
+    thirdOverride: needsThirdChoice ? thirdChoice : null,
+  }) : null;
+  const historicalWrite = async (nextResult, nextStatus = cur.status) => {
+    if (!manualEligible || manualLock.current) return false;
+    manualLock.current = true;
+    setManualBusy(true);
+    try {
+      let query = supabase.from("tournaments").update({
+        status: nextStatus, result: nextResult, updated_at: new Date().toISOString(),
+      }).eq("id", cur.id).eq("status", cur.status);
+      query = cur.updated_at ? query.eq("updated_at", cur.updated_at) : query.is("updated_at", null);
+      const { data, error } = await query.select("id");
+      if (error || !data?.length) {
+        showToast("error", "⚠️ 大会の変更を保存できませんでした。最新の状態を確認してやり直してください。");
+        await reload();
+        return false;
+      }
+      await reload();
+      return true;
+    } catch {
+      showToast("error", "⚠️ 保存を確認できません。画面を開き直して大会の状態を確認してください。");
+      return false;
+    } finally {
+      setManualBusy(false);
+      manualLock.current = false;
+    }
+  };
+  const beginHistoricalEntry = async () => {
+    if (!manualEligible || manualActive) return;
+    if (!window.confirm("開催済み大会の結果を手入力します。現在の確定結果や精算はこの操作で変わりません。続けますか？")) return;
+    if (await historicalWrite({ ...result, manualEntry: { ...manualEntry, active: true } })) {
+      showToast("success", "手入力モードを開始しました");
+    }
+  };
+  const saveHistoricalChips = async values => {
+    if (!manualActive || !teams) return false;
+    const totals = validateTournamentChipTotals(teams.flat(), values);
+    if (!totals) { showToast("error", "⚠️ 各参加者のチップの通算増減を整数で入力してください。増減なしは0です。"); return false; }
+    if (!await historicalWrite({ ...result, manualEntry: { ...manualEntry, chipTotals: totals } })) return false;
+    showToast("success", "大会の通算チップを保存しました");
+    return true;
+  };
   const finishTournament = async () => {
-    if (!allFinalDone) { showToast("error", "⚠️ 決勝・3位決定戦に未入力の卓があります"); return; }
+    if (!isAdmin) return;
+    if (manualActive) {
+      if (!manualPreview) { showToast("error", "⚠️ 半荘の記録と通算チップを確認してください。"); return; }
+      if (manualFinalizeLock.current || manualLock.current) return;
+      if (!window.confirm(`大会を終了して結果を確定します。\n優勝：チーム${TEAM_NAMES[manualPreview.podium[0]]}\n予想の精算は変更しません。よろしいですか？`)) return;
+      manualFinalizeLock.current = true;
+      setManualFinalChecking(true);
+      try {
+        const fresh = await supabase.from("tournament_games").select("*", { count: "exact" }).eq("tournament_id", cur.id);
+        const snapshot = rows => JSON.stringify(rows.map(g => [String(g.id), g.updated_at, g.status, g.stage, g.round, g.table_no, g.team_idx, g.seats, g.raw, g.points, g.yakuman])
+          .sort((a, b) => a[0].localeCompare(b[0])));
+        if (fresh.error || !Array.isArray(fresh.data) || (fresh.count != null && fresh.count !== fresh.data.length) ||
+            snapshot(fresh.data) !== snapshot(tGames)) {
+          showToast("error", "⚠️ 最新の半荘記録を確認できません。再読み込みした一覧から、集計を確認し直してください。");
+          await reload();
+          return;
+        }
+        const next = { ...result, ...manualLineup, ...manualPreview, manualEntry: { ...manualEntry, active: false } };
+        if (await historicalWrite(next, "done")) showToast("success", "🏆 大会の結果を確定しました");
+      } catch {
+        showToast("error", "⚠️ 大会結果を確定できたか確認できません。最新の画面を確認してください。");
+      } finally {
+        manualFinalizeLock.current = false;
+        setManualFinalChecking(false);
+      }
+      return;
+    }
+    if (manualEntry || !allFinalDone) { showToast("error", "⚠️ 決勝・3位決定戦に未入力の卓があります"); return; }
     const res = computeResult({ teams, s: { ...s, carryOver: effCarry }, prelimRows: standings, finalists: result.finalists, third: result.third, finalGames, thirdGames, allGames: tGames });
     if (!window.confirm(`大会を終了して結果を確定します。\n優勝：チーム${TEAM_NAMES[res.podium[0]]}\nよろしいですか？`)) return;
     const { error } = await supabase.from("tournaments").update({ status: "done", result: { ...result, ...res }, updated_at: new Date().toISOString() }).eq("id", cur.id);
@@ -1173,6 +1278,7 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
     reload();
   };
   const reopenTournament = async () => {
+    if (manualEntry) return;
     if (!window.confirm("結果の確定を取り消して、決勝中に戻しますか？（点数を直したあと、もう一度「大会終了」を押してください）")) return;
     const { podium, finalRows: fr, awards, decidedAt, ...rest } = result;
     await supabase.from("tournaments").update({ status: "final", result: rest, updated_at: new Date().toISOString() }).eq("id", cur.id);
@@ -1183,7 +1289,7 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
     .sort((a, b) => String(b.result?.decidedAt || "").localeCompare(String(a.result?.decidedAt || "")));
 
   // ---- 優勝チーム予想（段階4b） ----
-  const predOpen = !!teams && cur?.status === "closed";
+  const predOpen = !manualEntry && !!teams && cur?.status === "closed";
   const predBets = cur ? raceBets.filter(b => b.session_date === predKey(cur)) : [];
   const allStrengths = teams ? calcStrengths(sessions, teams.flat()) : {};
   const winProbs = teams ? teamWinProbs(teams, allStrengths) : [];
@@ -1234,10 +1340,12 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
   const lastPtsRef = useRef({});
   const changedTeams = new Set(standings.filter(r => lastPtsRef.current[r.idx] !== undefined && lastPtsRef.current[r.idx] !== r.pts).map(r => r.idx));
   useEffect(() => { const m = {}; standings.forEach(r => { m[r.idx] = r.pts; }); lastPtsRef.current = m; });
-  const makeSchedule = async (skipConfirm) => {
-    if (!teams) return;
+  const makeSchedule = async (skipConfirm, rebuildHasLock = false) => {
+    if (!isAdmin || !teams || manualEntry || (scheduleLock.current && !rebuildHasLock)) return;
     const R = Math.max(1, Number(s.prelimGames) || 3);
-    if (!skipConfirm && !window.confirm(`予選${R}回分の組み合わせ${s.seatMode === "auto" ? "と席順" : ""}を作ります。よろしいですか？`)) return;
+    const prompt = prelimGames.length ? "保存済みの組み合わせを確認し、予選を再開します。よろしいですか？" :
+      `予選${R}回分の組み合わせ${s.seatMode === "auto" ? "と席順" : ""}を作ります。よろしいですか？`;
+    if (!skipConfirm && !window.confirm(prompt)) return;
     const rows = canSplitTables(teams)
       ? buildSplitSchedule(teams, R).flatMap((tables, ri) => tables.map((tb, ti) => ({
           tournament_id: cur.id, stage: "prelim", round: ri + 1, table_no: ti + 1, team_idx: tb.map(x => x.ti), seats: tb.map(x => x.id),
@@ -1246,18 +1354,45 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
           tournament_id: cur.id, stage: "prelim", round: ri + 1, table_no: ti + 1, team_idx: pr,
           seats: s.seatMode === "auto" ? autoSeats(teams[pr[0]], teams[pr[1]]) : null,
         })));
-    const { error } = await supabase.from("tournament_games").insert(rows);
-    if (error) { console.error("schedule error:", error); showToast("error", "⚠️ 組み合わせの保存失敗: " + error.message); return; }
-    await supabase.from("tournaments").update({ status: "prelim", updated_at: new Date().toISOString() }).eq("id", cur.id);
-    showToast("success", "🀄 予選の組み合わせを作りました");
-    reload();
+    scheduleLock.current = true;
+    setScheduleBusy(true);
+    try {
+      if (skipConfirm && cur.status === "prelim") {
+        // Explicit redraw remains separate from normal creation/recovery.
+        const { error } = await supabase.from("tournament_games").insert(rows);
+        if (error) {
+          showToast("error", "⚠️ 組み合わせの再保存に失敗しました。再読み込みして状態を確認してください。");
+          return;
+        }
+        showToast("success", "🀄 予選の組み合わせを作り直しました");
+      } else {
+        const saved = await savePrelimSchedule(supabase, cur, rows);
+        showToast(saved.ok ? "success" : "error", saved.message);
+      }
+      await reload();
+    } catch {
+      showToast("error", "⚠️ 組み合わせの保存を確認できません。再読み込みして状態を確認してください。");
+    } finally {
+      scheduleLock.current = false;
+      setScheduleBusy(false);
+    }
   };
   const rebuildSchedule = async () => {
+    if (!isAdmin || manualEntry || scheduleLock.current) return;
     if (prelimGames.some(g => g.status === "done")) { showToast("error", "⚠️ 点数が入った対局があるので作り直せません"); return; }
     if (!window.confirm("予選の組み合わせを作り直しますか？")) return;
-    const { error } = await supabase.from("tournament_games").delete().eq("tournament_id", cur.id).eq("stage", "prelim");
-    if (error) { showToast("error", "⚠️ 削除失敗: " + error.message); return; }
-    await makeSchedule(true);
+    scheduleLock.current = true;
+    setScheduleBusy(true);
+    try {
+      const { error } = await supabase.from("tournament_games").delete().eq("tournament_id", cur.id).eq("stage", "prelim").neq("status", "done");
+      if (error) { showToast("error", "⚠️ 削除失敗: " + error.message); return; }
+      await makeSchedule(true, true);
+    } catch {
+      showToast("error", "⚠️ 組み合わせの再作成を確認できません。再読み込みして状態を確認してください。");
+    } finally {
+      scheduleLock.current = false;
+      setScheduleBusy(false);
+    }
   };
 
   // ---- 今のあなたがやること ----
@@ -1368,6 +1503,46 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
           </div>
         )}
 
+        {manualEligible && (
+          <div className="tk-card">
+            <h3>大会結果の手入力（運営）</h3>
+            {!manualActive ? (
+              <button className="tk-btn sub" disabled={manualBusy} onClick={beginHistoricalEntry}>
+                {manualEntry ? "確定した記録を修正する" : "開催済み大会の結果を手入力する"}
+              </button>
+            ) : (
+              <>
+                <div className="tk-muted">通常の対局開始は不要です。実際の半荘を登録し、入力後は大会結果を確認して確定してください。スコアだけの半荘がある場合、最高素点賞は自動確定しません。</div>
+                <button className="tk-btn" style={{ marginTop: 8 }} disabled={manualFinalChecking} onClick={() => { setManualGameToEdit(null); setSheet("manualGames"); }}>＋ 半荘を追加する</button>
+                <TournamentManualResults games={tGames} members={members} onEdit={manualFinalChecking ? null : id => { setManualGameToEdit(id); setSheet("manualGames"); }} />
+                <button className="tk-btn sub" style={{ marginTop: 8 }} disabled={manualFinalChecking} onClick={() => setSheet("manualChips")}>大会トータルのチップを入力する{manualTotals ? "（保存済み）" : ""}</button>
+                {needsThirdChoice && (
+                  <label className="tk-lbl" style={{ display: "block", marginTop: 10 }}>
+                    予選同点・3位決定戦なし：当日の3位
+                    <select className="tk-in" value={thirdChoice ?? ""} onChange={e => {
+                      const value = e.target.value;
+                      setManualThirdOverride(prev => ({ ...prev, [cur.id]: value === "" ? undefined : Number(value) }));
+                    }}>
+                      <option value="">実際の3位チームを選択</option>
+                      {thirdTies.map(row => <option key={row.idx} value={row.idx}>チーム{TEAM_NAMES[row.idx]}</option>)}
+                    </select>
+                  </label>
+                )}
+                {manualLineup?.error && <div className="tk-muted" style={{ marginTop: 8 }}>{manualLineup.error}</div>}
+                {manualPreview && (
+                  <div className="tk-muted" role="status" style={{ marginTop: 8 }}>
+                    確定前の集計：{manualPreview.podium.map((idx, place) => idx == null ? null : `${place + 1}位 チーム${TEAM_NAMES[idx]}`).filter(Boolean).join(" ／ ")}
+                  </div>
+                )}
+                <button className="tk-btn" style={{ marginTop: 8 }} disabled={!manualPreview || manualBusy || manualFinalChecking} onClick={finishTournament}>🏁 大会終了・結果を確定（運営）</button>
+              </>
+            )}
+          </div>
+        )}
+        {manualEligible && manualEntry && !manualActive && (
+          <div className="tk-card"><TournamentManualResults games={tGames} members={members} /></div>
+        )}
+
         {/* 結果発表（段階3b） */}
         {cur && teams && cur.status === "done" && result.podium && (
           <div className="tk-card" style={{ borderColor: "#f7cd79", boxShadow: "0 0 18px rgba(247,205,121,.35)" }}>
@@ -1394,12 +1569,12 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
                 <span style={{ flex: 1 }}>{result.awards.yakuman.map(y => `${members.find(m => m.id === y.id)?.name}（${y.count}回）`).join("・")}<span className="tk-muted">　1回につき、他チームの参加者1人500円</span></span>
               </div>
             )}
-            {isAdmin && <button className="tk-btn sub" style={{ marginTop: 10 }} onClick={reopenTournament}>↩ 結果の確定を取り消す（運営）</button>}
+            {isAdmin && !manualEntry && <button className="tk-btn sub" style={{ marginTop: 10 }} onClick={reopenTournament}>↩ 結果の確定を取り消す（運営）</button>}
           </div>
         )}
 
         {/* 決勝・3位決定戦（段階3b） */}
-        {cur && teams && (cur.status === "final" || cur.status === "done") && result.finalists && (
+        {cur && teams && (!manualActive || isAdmin) && (cur.status === "final" || cur.status === "done") && result.finalists && (
           <>
             {isAdmin && finalistsChanged && (
               <div className="tk-card" style={{ borderColor: "#e74c3c", background: "rgba(231,76,60,.15)" }}>
@@ -1433,7 +1608,7 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
             <div className="tk-muted" style={{ margin: "-2px 4px 10px" }}>
               大会の対局が終わったあとの半荘は、いつもの「➕ 対局開始」で記録してください（Tリーグの個人戦として、リーグ成績に入ります）。
             </div>
-            {isAdmin && cur.status === "final" && (
+            {isAdmin && !manualEntry && cur.status === "final" && (
               <div className="tk-card">
                 <button className="tk-btn" disabled={!allFinalDone} onClick={finishTournament}>🏁 大会終了・結果を確定（運営）{allFinalDone ? "" : "　※全卓の入力後に押せます"}</button>
                 {![...finalGames, ...thirdGames].some(g => g.status === "done") && (
@@ -1534,7 +1709,7 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
                                 <span className="tk-muted" style={{ width: 18 }}>{seatFixed(g) ? SEAT_NAMES[k] : ""}</span>
                                 <span style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{m?.name}{g.team_idx.length > 2 ? <span className="tk-muted">（チーム{TEAM_NAMES[teams.findIndex(tm => tm.includes(id))]}）</span> : null}{(g.yakuman || []).includes(id) ? " ★役満" : ""}</span>
                                 {done && <>
-                                  <span style={{ width: 60, textAlign: "right" }}>{Number(g.raw?.[id]).toLocaleString()}</span>
+                                  <span style={{ width: 60, textAlign: "right" }}>{g.raw?.[id] == null ? "—" : Number(g.raw[id]).toLocaleString()}</span>
                                   <span style={{ width: 50, textAlign: "right", fontWeight: 700, color: Number(g.points?.[id]) >= 0 ? "#f7cd79" : "#7fb9e0" }}>{fmtPt(g.points?.[id] || 0)}</span>
                                   <span className="tk-muted" style={{ width: 38, textAlign: "right" }}>🪙{g.chips?.[id] ?? 0}</span>
                                 </>}
@@ -1553,13 +1728,13 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
                 );
               })}
               <div className="tk-muted">決勝に進めなかった人の余興の半荘は、いつもの「➕ 対局開始」で卓2・卓3を使って記録できます（リーグ成績に入ります）。</div>
-              {isAdmin && cur.status === "prelim" && (
+              {isAdmin && !manualEntry && cur.status === "prelim" && (
                 <button className="tk-btn" style={{ marginTop: 8 }} disabled={!allPrelimDone} onClick={startFinal}>
                   🏆 予選終了 → 決勝へ（運営）{allPrelimDone ? "" : "　※全卓の入力後に押せます"}
                 </button>
               )}
-              {isAdmin && cur.status === "prelim" && !prelimGames.some(g => g.status === "done") && (
-                <button className="tk-btn sub" style={{ marginTop: 8 }} onClick={rebuildSchedule}>↻ 組み合わせを作り直す（運営・点数が入る前だけ）</button>
+              {isAdmin && !manualEntry && cur.status === "prelim" && !prelimGames.some(g => g.status === "done") && (
+                <button className="tk-btn sub" style={{ marginTop: 8 }} disabled={scheduleBusy} onClick={rebuildSchedule}>↻ 組み合わせを作り直す（運営・点数が入る前だけ）</button>
               )}
             </div>
           </>
@@ -1720,10 +1895,10 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
                     🎬 {draw.method === "amida" ? "あみだくじを最初から再生" : "抽選の様子をもう一度見る"}
                   </button>
                 )}
-                {isAdmin && cur.status === "closed" && (
-                  <button className="tk-btn" style={{ marginTop: 8 }} onClick={() => makeSchedule(false)}>🀄 予選の組み合わせを作る（運営）</button>
+                {isAdmin && !manualEntry && cur.status === "closed" && (
+                  <button className="tk-btn" style={{ marginTop: 8 }} disabled={scheduleBusy} onClick={() => makeSchedule(false)}>{prelimGames.length ? "🀄 保存済みの組み合わせで予選を再開（運営）" : "🀄 予選の組み合わせを作る（運営）"}</button>
                 )}
-                {isAdmin && cur.status === "closed" && <button className="tk-btn sub" style={{ marginTop: 8, color: "#e74c3c", borderColor: "rgba(231,76,60,.6)" }} onClick={resetDraw}>↩ チームをやり直す（運営）</button>}
+                {isAdmin && !manualEntry && cur.status === "closed" && prelimGames.length === 0 && <button className="tk-btn sub" style={{ marginTop: 8, color: "#e74c3c", borderColor: "rgba(231,76,60,.6)" }} onClick={resetDraw}>↩ チームをやり直す（運営）</button>}
               </>
             ) : (
               <>
@@ -1865,6 +2040,14 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
       {sheet && (
         <div className="tk-sheet-bg" onClick={() => setSheet(null)}>
           <div className="tk-sheet" onClick={e => e.stopPropagation()}>
+            {sheet === "manualGames" && manualEligible && manualActive && (
+              <TournamentManualEntry key={cur.id + ":" + manualGameToEdit + ":" + JSON.stringify(teams)} tournament={cur} isAdmin={isAdmin} teams={teams} members={members} initialGameId={manualGameToEdit}
+                games={tGames} supabase={supabase} showToast={showToast} onDone={reload} onClose={() => setSheet(null)} />
+            )}
+            {sheet === "manualChips" && manualEligible && manualActive && (
+              <TournamentChipSheet key={cur.id} ids={teams.flat()} members={members} initial={manualEntry.chipTotals}
+                busy={manualBusy} onSave={async values => { if (await saveHistoricalChips(values)) setSheet(null); }} onClose={() => setSheet(null)} />
+            )}
             {sheet === "history" && isAdmin && (
               <HistoryForm key={historyEdit?.id || "new"} record={historyEdit} members={members} Av={Av} showToast={showToast} onDone={() => { setSheet(null); setHistoryEdit(null); reload(); }} onClose={() => { setSheet(null); setHistoryEdit(null); }} />
             )}
@@ -1892,7 +2075,7 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
         </div>
       )}
 
-      {gameSheet && teams && (() => {
+      {gameSheet && teams && !manualEntry && (() => {
         const g = tGames.find(x => x.id === gameSheet);
         if (!g) return null;
         return (
@@ -2198,6 +2381,25 @@ function PredictionCard({ teams, members, Av, winProbs, predBets, predOpen, self
 }
 
 // ---- 対局の一覧（決勝・3位決定戦で使う） ----
+function TournamentChipSheet({ ids, members, initial, busy, onSave, onClose }) {
+  const [values, setValues] = useState(() => Object.fromEntries(ids.map(id => [id, initial?.[id] == null ? "" : String(initial[id])])));
+  return (
+    <>
+      <h3>大会トータルのチップ</h3>
+      <p className="tk-muted">1人ずつ、大会全体の増減を入力します。増減なしは「0」。半荘別には入力しません。</p>
+      {ids.map(id => (
+        <label key={id} className="tk-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+          <span>{members.find(m => Number(m.id) === Number(id))?.name || `参加者${id}`}</span>
+          <input className="tk-in" type="text" inputMode="text" size={7} value={values[id]}
+            onChange={e => setValues(prev => ({ ...prev, [id]: e.target.value }))} />
+        </label>
+      ))}
+      <button className="tk-btn" disabled={busy} onClick={() => onSave(values)}>{busy ? "保存中…" : "通算チップを保存する"}</button>
+      <button className="tk-btn sub" disabled={busy} onClick={onClose}>閉じる</button>
+    </>
+  );
+}
+
 function GameRounds({ gs, teams, members, selfId, canInput, onOpen }) {
   return [...gs].sort((a, b) => a.round - b.round).map(g => {
     const ids = gameMembers(g, teams);
@@ -2213,7 +2415,7 @@ function GameRounds({ gs, teams, members, selfId, canInput, onOpen }) {
             <span className="tk-muted" style={{ width: 18 }}>{g.seats ? SEAT_NAMES[k] : ""}</span>
             <span style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{members.find(m => m.id === id)?.name}{(g.yakuman || []).includes(id) ? " ★役満" : ""}</span>
             {done && <>
-              <span style={{ width: 60, textAlign: "right" }}>{Number(g.raw?.[id]).toLocaleString()}</span>
+              <span style={{ width: 60, textAlign: "right" }}>{g.raw?.[id] == null ? "—" : Number(g.raw[id]).toLocaleString()}</span>
               <span style={{ width: 50, textAlign: "right", fontWeight: 700, color: Number(g.points?.[id]) >= 0 ? "#f7cd79" : "#7fb9e0" }}>{fmtPt(g.points?.[id] || 0)}</span>
               <span className="tk-muted" style={{ width: 38, textAlign: "right" }}>🪙{g.chips?.[id] ?? 0}</span>
             </>}
