@@ -13,7 +13,7 @@ const existing = {
 const change = (label, value) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
 const save = () => fireEvent.click(screen.getByRole("button", { name: /この半荘を登録|この卓の記録を更新/ }));
 function fill(ids, scores = [30, 10, -10, -30]) {
-  ["東", "南", "西", "北"].forEach((w, i) => {
+  ["1人目", "2人目", "3人目", "4人目"].forEach((w, i) => {
     change(w + "の選手", ids[i]);
     change(w + "のスコア", scores[i]);
   });
@@ -46,20 +46,20 @@ afterEach(() => jest.restoreAllMocks());
 
 test("運営権限なしでは入力できない", () => {
   setup([], { props: { isAdmin: false } });
-  expect(screen.queryByLabelText("東の選手")).toBeNull();
+  expect(screen.queryByLabelText("1人目の選手")).toBeNull();
 });
 
 test("開催後でも精算済みのスコアを直接保存し、素点・チップは作らない", async () => {
   const { db, calcPoints, onDone } = setup([{ ...existing, tournament_id: 10 }]);
   fill([1, 3, 5, 7], [30, 10, -10, -30]);
-  fireEvent.click(screen.getByLabelText("東の役満"));
+  fireEvent.click(screen.getByLabelText("1人目の役満"));
   save();
   await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
 
   expect(calcPoints).not.toHaveBeenCalled();
   expect(db.insert).toHaveBeenCalledWith({
     tournament_id: 9, stage: "prelim", round: 1, table_no: 1, status: "done", team_idx: [0, 1, 2, 3],
-    seats: [1, 3, 5, 7], raw: {}, points: { 1: 30, 3: 10, 5: -10, 7: -30 }, yakuman: [1],
+    seats: null, raw: {}, points: { 1: 30, 3: 10, 5: -10, 7: -30 }, yakuman: [1],
   });
   expect(db.update).not.toHaveBeenCalled();
 });
@@ -67,15 +67,15 @@ test("開催後でも精算済みのスコアを直接保存し、素点・チ�
 test("未入力・重複・端数・合計不一致と確認キャンセルは保存しない", () => {
   const { db } = setup();
   fill([1, 3, 2, 1]);
-  expect(screen.getByLabelText("東の選手")).toHaveValue("");
+  expect(screen.getByLabelText("1人目の選手")).toHaveValue("");
   save();
-  change("東の選手", 4);
-  change("東のスコア", "30.44");
+  change("1人目の選手", 4);
+  change("1人目のスコア", "30.44");
   save();
-  change("東のスコア", "30.1");
+  change("1人目のスコア", "30.1");
   save();
   expect(window.confirm).not.toHaveBeenCalled();
-  change("東のスコア", "30");
+  change("1人目のスコア", "30");
   window.confirm.mockReturnValue(false);
   save();
   expect(window.confirm).toHaveBeenCalledTimes(1);
@@ -93,9 +93,9 @@ test("同じ卓・同じ人の二重記録を防ぎ、対象行の明示選択�
   expect(screen.getByText(/同じ回戦の別の卓/)).toBeInTheDocument();
   expect(window.confirm).not.toHaveBeenCalled();
   change("入力する半荘", existing.id);
-  change("東の選手", 3);
-  expect(screen.getByLabelText("東のスコア")).toHaveValue("10");
-  expect(screen.getByLabelText("東の役満")).toBeChecked();
+  change("1人目の選手", 3);
+  expect(screen.getByLabelText("1人目のスコア")).toHaveValue("10");
+  expect(screen.getByLabelText("1人目の役満")).toBeChecked();
   save();
   await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
   expect(db.insert).not.toHaveBeenCalled();
@@ -112,7 +112,7 @@ test("未入力の予定卓は当日の別メンバーに変更可。競合時�
   save();
   expect(await screen.findByRole("alert")).toHaveTextContent("他の端末");
   expect(write.is).toHaveBeenCalledWith("updated_at", null);
-  expect(screen.getByLabelText("東のスコア")).toHaveValue("30");
+  expect(screen.getByLabelText("1人目のスコア")).toHaveValue("30");
   expect(showToast).not.toHaveBeenCalled();
 });
 
@@ -156,8 +156,8 @@ test("同時登録の一意制約エラーを上書きせず再読み込みを�
 test("既存チップを残すため対象者を別人に変更しない", () => {
   const { db } = setup([existing]);
   change("入力する半荘", existing.id);
-  change("東の選手", 5);
-  change("東のスコア", "30");
+  change("1人目の選手", 5);
+  change("1人目のスコア", "30");
   expect(screen.getByText(/チップの記録がある人/)).toBeInTheDocument();
   save();
   expect(db.update).not.toHaveBeenCalled();
@@ -168,7 +168,7 @@ test("3人分を入力し、自動計算ボタンで4人目の精算済みスコ
   fill([1, 3, 2, 4], ["+35.4", "+12.3", "-8.2", ""]);
   expect(screen.getByRole("button", { name: "この半荘を登録" })).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "4人目を自動計算" }));
-  expect(screen.getByLabelText("北のスコア")).toHaveValue("-39.5");
+  expect(screen.getByLabelText("4人目のスコア")).toHaveValue("-39.5");
   save();
   await waitFor(() => expect(db.insert).toHaveBeenCalledWith(expect.objectContaining({ points: { 1: 35.4, 3: 12.3, 2: -8.2, 4: -39.5 }, raw: {} })));
 });
@@ -177,9 +177,9 @@ test("先の3人に未入力がある間は自動計算できない", () => {
   setup();
   fill([1, 3, 2, 4], ["0.1", "", "-0.3", ""]);
   expect(screen.getByRole("button", { name: "4人目を自動計算" })).toBeDisabled();
-  change("南のスコア", "0.2");
+  change("2人目のスコア", "0.2");
   fireEvent.click(screen.getByRole("button", { name: "4人目を自動計算" }));
-  expect(screen.getByLabelText("北のスコア")).toHaveValue("0.0");
+  expect(screen.getByLabelText("4人目のスコア")).toHaveValue("0.0");
 });
 test("登録済みの卓を避けて次の番号を提案し、区分を変えると卓を切り替える", () => {
   setup([existing, { ...existing, id: 50, table_no: 2 }]);
@@ -188,4 +188,32 @@ test("登録済みの卓を避けて次の番号を提案し、区分を変え�
   expect(screen.getByLabelText("回戦と卓")).toHaveTextContent("第1回戦・卓1");
   change("対局種別", "third");
   expect(screen.getByLabelText("回戦と卓")).toHaveTextContent("第1回戦・卓2");
+});
+
+const planned = { ...existing, status: "scheduled", raw: {}, points: {}, chips: {}, yakuman: [] };
+test("自動作成済みの卓を同じ番号で再利用し、予定とは別の実際の4人を席順なしで記録する", async () => {
+  const { db, write } = setup([planned, { ...planned, id: 13, table_no: 2, seats: [5, 7, 6, 8] }]);
+  expect(screen.getByLabelText("回戦と卓")).toHaveTextContent("第1回戦・卓1");
+  expect(screen.getByText(/予定だけが入っています/)).toBeInTheDocument();
+  expect(screen.getByLabelText("1人目の選手")).toHaveValue("");
+  expect(screen.queryByLabelText("東の選手")).not.toBeInTheDocument();
+  fill([1, 3, 6, 8], ["40", "10", "-20", "-30"]);
+  save();
+  await waitFor(() => expect(db.update).toHaveBeenCalledWith(expect.objectContaining({
+    status: "done", stage: "prelim", round: 1, table_no: 1, seats: null,
+    team_idx: [0, 1, 2, 3], points: { 1: 40, 3: 10, 6: -20, 8: -30 },
+  })));
+  expect(db.insert).not.toHaveBeenCalled();
+  expect(write.eq).toHaveBeenCalledWith("id", planned.id);
+  expect(write.eq).toHaveBeenCalledWith("status", planned.status);
+  await waitFor(() => expect(screen.getByLabelText("回戦と卓")).toHaveTextContent("第1回戦・卓2"));
+});
+
+test("画面を開いた後に確定された卓は、予定卓として上書きしない", async () => {
+  const { db } = setup([planned], { fresh: [existing] });
+  fill([1, 3, 5, 7]);
+  save();
+  expect(await screen.findByRole("alert")).toHaveTextContent("他の端末");
+  expect(db.update).not.toHaveBeenCalled();
+  expect(db.insert).not.toHaveBeenCalled();
 });

@@ -1,15 +1,14 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { supabase } from "./supabase";
+import { unlockTournamentAdmin, useTournamentAdmin } from "./tournamentAdminAuth";
 import TournamentManualEntry, { TournamentManualResults } from "./TournamentManualEntry";
 import { savePrelimSchedule } from "./tournamentSchedule";
-import { manualResultLineup, validateTournamentChipTotals } from "./tournamentManualResult";
+import { manualResultLineup, validateTournamentChipTotals, tournamentGamePlayers } from "./tournamentManualResult";
 
 // ========================================================
 // 大会モード（段階1：入場演出・レギュレーション・参加受付・候補日投票）
 // ========================================================
 
-// 運営メニューの管理パスワード（コードに入るため、詳しい人なら読める。うっかり操作を防ぐ簡易な鍵）
-const ADMIN_PASS = "1234";
 const ADMIN_NAME = "りょう";
 const APP_URL = "https://tleague.nerima-night-crew.com";
 const SHARE_URL = APP_URL + "/taikai/"; // LINEで大会の画像つきカードになるページ（public/taikai/index.html）
@@ -255,7 +254,7 @@ function autoSeats(teamX, teamY) {
   const [X, Y] = shuffle([shuffle(teamX), shuffle(teamY)]);
   return [X[0], Y[0], X[1], Y[1]];
 }
-const gameMembers = (g, teams) => (g.seats && g.seats.length === 4 ? g.seats : g.team_idx.flatMap(i => teams[i] || []));
+const gameMembers = tournamentGamePlayers;
 // チーム順位：順位点の合計、同点は合計チップ
 function teamStandings(teams, games) {
   const rows = teams.map((tm, i) => ({ idx: i, members: tm, pts: 0, chips: 0, played: 0 }));
@@ -887,7 +886,7 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
   const [dates, setDates] = useState([]);
   const [entries, setEntries] = useState([]);
   const [selfId, setSelfId] = useState(() => { try { const v = localStorage.getItem("tleague_taikai_self"); return v ? Number(v) : null; } catch (e) { return null; } });
-  const [adminUnlocked, setAdminUnlocked] = useState(() => { try { return sessionStorage.getItem("tleague_taikai_admin") === "1"; } catch (e) { return false; } });
+  const { unlocked: adminUnlocked, lock: lockAdmin } = useTournamentAdmin(supabase.auth);
   const [selectedTid, setSelectedTid] = useState(null);
   const [sheet, setSheet] = useState(null); // null | who | answer | admin
   const [afterWho, setAfterWho] = useState(null);
@@ -1003,6 +1002,7 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
   const entryOpen = !!cur && cur.status === "entry" && !deadlinePassed;
 
   const selectSelf = id => {
+    if (id !== selfId && adminUnlocked) void lockAdmin();
     setSelfId(id);
     try { localStorage.setItem("tleague_taikai_self", String(id)); } catch (e) { /* 保存できなくても動作は続ける */ }
     setSheet(afterWho);
@@ -1146,7 +1146,7 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
   const seatFixed = g => !!g.seats && (s.seatMode === "auto" || g.status === "done" || !canSplitTables(teams));
   const fin = Number(s.finalists || 2);
   const myNext = teams && !manualEntry ? prelimGames.find(g => g.status !== "done" && gameMembers(g, teams).includes(selfId)) : null;
-  const canInput = g => !manualEntry && (isAdmin || (!!teams && gameMembers(g, teams).includes(selfId))); // その卓の4人と運営は、入力済みでも修正できる
+  const canInput = g => !manualEntry && !(g.status === "done" && !g.seats && !Object.keys(g.raw || {}).length) && (isAdmin || (!!teams && gameMembers(g, teams).includes(selfId))); // その卓の4人と運営は、入力済みでも修正できる
   // ---- 決勝・3位決定戦・結果（段階3b） ----
   const result = cur?.result || {};
   const finalGames = tGames.filter(g => g.stage === "final");
@@ -2066,7 +2066,7 @@ export default function Taikai({ members, sessions = [], Av, showToast }) {
             )}
             {sheet === "admin" && (
               <AdminSheet me={me} isAdminUser={isAdminUser} adminUnlocked={adminUnlocked}
-                onUnlock={() => { setAdminUnlocked(true); try { sessionStorage.setItem("tleague_taikai_admin", "1"); } catch (e) { /* 保存できなくても動作は続ける */ } }}
+                onUnlock={password => unlockTournamentAdmin(supabase.auth, password)}
                 tournaments={tournaments} cur={isAdmin ? cur : null} dates={dates} joinCount={players.length} awardTally={awardTally}
                 tEntries={tEntries} members={members} Av={Av}
                 showToast={showToast} onSelectTournament={setSelectedTid} reload={reload} onClose={() => setSheet(null)} />
@@ -2970,6 +2970,7 @@ function AnswerSheet({ cur, me, Av, tDates, myEntry, dateIds, teamVoteOn, awardV
 // ---- 運営メニュー（りょう＋管理パスワード） ----
 function AdminSheet({ me, isAdminUser, adminUnlocked, onUnlock, tournaments, cur, dates, joinCount, awardTally = {}, tEntries = [], members = [], Av, showToast, onSelectTournament, reload, onClose }) {
   const [pass, setPass] = useState("");
+  const [unlocking, setUnlocking] = useState(false);
   const [creating, setCreating] = useState(false); // 大会がまだ無いときは、自動的に「新しく作る」になる
   const [form, setForm] = useState(() => toForm(cur));
   const [newDate, setNewDate] = useState("");
@@ -2996,11 +2997,22 @@ function AdminSheet({ me, isAdminUser, adminUnlocked, onUnlock, tournaments, cur
       <>
         <h3 style={{ fontSize: 16, margin: "0 0 8px" }}>⚙️ 運営メニュー</h3>
         <div className="tk-lbl" style={{ marginTop: 0 }}>管理パスワード</div>
-        <input className="tk-in" type="password" inputMode="numeric" value={pass} onChange={e => setPass(e.target.value)} />
-        <button className="tk-btn" style={{ marginTop: 12 }} onClick={() => {
-          if (pass === ADMIN_PASS) { onUnlock(); setPass(""); }
-          else showToast("error", "⚠️ パスワードが違います");
-        }}>開く</button>
+        <form onSubmit={async e => {
+          e.preventDefault();
+          if (unlocking || !pass) return;
+          setUnlocking(true);
+          const password = pass;
+          setPass("");
+          try { await onUnlock(password); }
+          catch (error) { showToast("error", error.message); }
+          finally { setUnlocking(false); }
+        }}>
+          <input aria-label="管理パスワード" className="tk-in" type="password" autoComplete="current-password"
+            maxLength={256} disabled={unlocking} value={pass} onChange={e => setPass(e.target.value)} />
+          <button type="submit" className="tk-btn" style={{ marginTop: 12 }} disabled={unlocking || !pass}>
+            {unlocking ? "確認中…" : "開く"}
+          </button>
+        </form>
         <button className="tk-btn sub" style={{ marginTop: 8 }} onClick={onClose}>閉じる</button>
       </>
     );
