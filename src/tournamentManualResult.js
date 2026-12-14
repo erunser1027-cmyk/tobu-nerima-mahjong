@@ -10,10 +10,19 @@ export function validateTournamentChipTotals(ids, values = {}) {
   return totals;
 }
 
+export function tournamentGamePlayers(game, teams = []) {
+  if (game.seats?.length === 4) return game.seats.map(Number);
+  const recorded = Object.keys(game.points || {}).map(Number);
+  if (game.status === "done" && recorded.length === 4 && recorded.every(Number.isSafeInteger)) return recorded;
+  return (game.team_idx || []).flatMap(i => teams[i] || []).map(Number);
+}
+
 export function manualResultLineup(teams, games) {
-  const complete = g => g.status === "done" && Array.isArray(g.seats) &&
-    g.seats.length === 4 && new Set(g.seats.map(Number)).size === 4 &&
-    g.seats.every(id => g.points?.[id] != null && Number.isFinite(Number(g.points[id])));
+  const complete = g => {
+    const ids = tournamentGamePlayers(g);
+    return g.status === "done" && ids.length === 4 && new Set(ids).size === 4 &&
+      ids.every(id => g.points?.[id] != null && Number.isFinite(Number(g.points[id])));
+  };
   const prelim = games.filter(g => g.stage === "prelim");
   const final = games.filter(g => g.stage === "final");
   const thirdGames = games.filter(g => g.stage === "third");
@@ -24,12 +33,12 @@ export function manualResultLineup(teams, games) {
     if (first.length !== 2 || first.some(i => !teams[i] || teams[i].length !== 2)) return null;
     const seatSet = first.flatMap(i => teams[i].map(Number)).sort((a, b) => a - b).join(",");
     return records.every(g => [...new Set((g.team_idx || []).map(Number))].sort((a, b) => a - b).join(",") === first.join(",") &&
-      g.seats.map(Number).sort((a, b) => a - b).join(",") === seatSet) ? first : null;
+      tournamentGamePlayers(g).slice().sort((a, b) => a - b).join(",") === seatSet) ? first : null;
   };
   const finalists = pair(final);
   const third = thirdGames.length ? pair(thirdGames) : null;
   if (!finalists || (thirdGames.length && (!third || third.some(i => finalists.includes(i))))) {
-    return { error: "決勝・3位決定戦の出場チームと東南西北の4人を確認してください。" };
+    return { error: "決勝・3位決定戦の出場チームと実際に対局した4人を確認してください。" };
   }
   return { finalists, third };
 }
